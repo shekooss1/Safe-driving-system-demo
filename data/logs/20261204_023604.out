@@ -1,0 +1,7 @@
+[dms] camera 0 opened (backend 0)
+[dms] session 20261204_023604 started, source=0
+WARNING: Logging before InitGoogle() is written to STDERR
+W0000 00:00:1796344566.985694   19760 face_landmarker_graph.cc:181] Sets FaceBlendshapesGraph acceleration to xnnpack by default.
+INFO: Created TensorFlow Lite XNNPACK delegate for CPU.
+W0000 00:00:1796344566.994719   35404 inference_feedback_manager.cc:121] Feedback manager requires a model with a single signature inference. Disabling support for feedback tensors.
+W0000 00:00:1796344567.006877   37224 inference_feedback_manager.cc:121] Feedback manager requires a model with a single signature inference. Disabling support for feedback tensors.

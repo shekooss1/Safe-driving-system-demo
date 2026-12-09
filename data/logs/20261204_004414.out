@@ -1,0 +1,15 @@
+WARNING: Logging before InitGoogle() is written to STDERR
+W0000 00:00:1796337859.328930   28860 face_landmarker_graph.cc:181] Sets FaceBlendshapesGraph acceleration to xnnpack by default.
+INFO: Created TensorFlow Lite XNNPACK delegate for CPU.
+W0000 00:00:1796337859.357520   33468 inference_feedback_manager.cc:121] Feedback manager requires a model with a single signature inference. Disabling support for feedback tensors.
+W0000 00:00:1796337859.370531   33468 inference_feedback_manager.cc:121] Feedback manager requires a model with a single signature inference. Disabling support for feedback tensors.
+Traceback (most recent call last):
+  File "<frozen runpy>", line 201, in _run_module_as_main
+  File "<frozen runpy>", line 87, in _run_code
+  File "C:\Users\sigma\OneDrive\Desktop\before me\Statistics Project\dms\__main__.py", line 3, in <module>
+    main()
+    ~~~~^^
+  File "C:\Users\sigma\OneDrive\Desktop\before me\Statistics Project\dms\app.py", line 91, in main
+    os.replace(live_dir / "tmp.jpg", live_dir / "frame.jpg")
+    ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [WinError 5] Access is denied: 'C:\\Users\\sigma\\OneDrive\\Desktop\\before me\\Statistics Project\\data\\live\\tmp.jpg' -> 'C:\\Users\\sigma\\OneDrive\\Desktop\\before me\\Statistics Project\\data\\live\\frame.jpg'

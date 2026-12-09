@@ -1,0 +1,123 @@
+"""Load config/settings.toml into typed, read-only settings.
+
+No defaults here on purpose: every number lives in the TOML file.
+A missing or misspelled key fails loudly at start-up.
+"""
+import tomllib
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_PATH = ROOT / "config" / "settings.toml"
+
+
+@dataclass(frozen=True)
+class InputSettings:
+    source: int | str
+
+
+@dataclass(frozen=True)
+class FaceSettings:
+    model_path: str
+    min_detection_confidence: float
+    min_tracking_confidence: float
+
+
+@dataclass(frozen=True)
+class EyeSettings:
+    warmup_s: float
+    min_warmup_samples: int
+    fallback_baseline: float
+    closed_ratio: float
+    blink_min_s: float
+    blink_max_s: float
+    blink_window_s: float
+    blink_rate_limit: float
+
+
+@dataclass(frozen=True)
+class HeadSettings:
+    yaw_limit_deg: float
+    pitch_up_deg: float
+    pitch_down_deg: float
+
+
+@dataclass(frozen=True)
+class ObjectSettings:
+    model_path: str
+    pose_model_path: str
+    min_score: float
+    near_face_scale: float
+
+
+@dataclass(frozen=True)
+class IdentitySettings:
+    similarity_threshold: float
+
+
+@dataclass(frozen=True)
+class AlertSettings:
+    eyes_closed_s: float
+    look_away_s: float
+    phone_s: float
+    eating_s: float
+    beep: bool
+
+
+@dataclass(frozen=True)
+class FlagSettings:
+    min_share: float
+
+
+@dataclass(frozen=True)
+class EvalSettings:
+    hit_window_s: float
+    edge_drop_s: float
+
+
+@dataclass(frozen=True)
+class LogSettings:
+    dir: str
+    sessions_file: str
+
+
+@dataclass(frozen=True)
+class Settings:
+    input: InputSettings
+    face: FaceSettings
+    eyes: EyeSettings
+    head: HeadSettings
+    objects: ObjectSettings
+    identity: IdentitySettings
+    alerts: AlertSettings
+    flags: FlagSettings
+    eval: EvalSettings
+    log: LogSettings
+
+
+_SECTIONS = {
+    "input": InputSettings, "face": FaceSettings, "eyes": EyeSettings,
+    "head": HeadSettings, "objects": ObjectSettings, "identity": IdentitySettings, "alerts": AlertSettings,
+    "flags": FlagSettings, "eval": EvalSettings, "log": LogSettings,
+}
+
+
+def load(path: str | Path = DEFAULT_PATH) -> Settings:
+    raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    unknown = raw.keys() - _SECTIONS.keys()
+    if unknown:
+        raise ValueError(f"Unknown settings section(s): {sorted(unknown)}")
+    parts = {}
+    for name, cls in _SECTIONS.items():
+        want = {f.name for f in fields(cls)}
+        got = raw.get(name, {})
+        if got.keys() != want:
+            raise ValueError(
+                f"[{name}] missing {sorted(want - got.keys())}, unknown {sorted(got.keys() - want)}")
+        parts[name] = cls(**got)
+    return Settings(**parts)
+
+
+def repo_path(p: str) -> Path:
+    """Resolve a settings path relative to the repo root."""
+    return ROOT / p
