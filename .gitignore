@@ -11,3 +11,18 @@ __pycache__/
 # IDE
 .vscode/
 .idea/
+
+# Runtime data
+data/live/*
+data/logs/*
+data/dms.sqlite3
+
+# Keep required model files/scripts
+!data/models/
+
+# Local configuration
+config/settings.toml
+
+# Downloaded ML models
+data/models/*.onnx
+data/models/*.task
