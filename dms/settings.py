@@ -33,6 +33,8 @@ class EyeSettings:
     blink_max_s: float
     blink_window_s: float
     blink_rate_limit: float
+    ear_max_yaw_deg: float
+    ear_max_pitch_deg: float
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,12 @@ class HeadSettings:
     yaw_limit_deg: float
     pitch_up_deg: float
     pitch_down_deg: float
+    look_away_grace_s: float
+    gaze_side_deg: float = 25.0   # LOCAL FIX: eyes-only look away
+    gaze_down_deg: float = 20.0
+    gaze_up_deg: float = 20.0
+    gaze_max_head_deg: float = 45.0   # LOCAL FIX: head beyond this -> eyes cannot cancel the turn
+    gaze_vertical_gain: float = 3.0   # LOCAL FIX: up/down iris reading is too small; multiply it
 
 
 @dataclass(frozen=True)
@@ -48,11 +56,14 @@ class ObjectSettings:
     pose_model_path: str
     min_score: float
     near_face_scale: float
+    infer_every_s: float
+    imgsz: int
 
 
 @dataclass(frozen=True)
 class IdentitySettings:
     similarity_threshold: float
+    require_blink: bool
 
 
 @dataclass(frozen=True)
@@ -61,6 +72,7 @@ class AlertSettings:
     look_away_s: float
     phone_s: float
     eating_s: float
+    drinking_s: float
     beep: bool
 
 

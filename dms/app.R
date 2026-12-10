@@ -139,20 +139,24 @@ api_df <- function(path, key, token) {
   if (is.data.frame(d) && nrow(d)) d else NULL
 }
 
-CLASSES   <- c("Normal", "Drowsy", "Distracted", "Phone", "Eating", "No data")
-RISKY     <- c("Drowsy", "Distracted", "Phone", "Eating")
+# LOCAL FIX: Drinking added (project requirement).
+CLASSES   <- c("Normal", "Drowsy", "Distracted", "Phone", "Drinking", "Eating", "No data")
+RISKY     <- c("Drowsy", "Distracted", "Phone", "Drinking", "Eating")
 CLASS_COL <- c(Normal = "#2f9e8f", Drowsy = "#e74c3c", Distracted = "#f39c12",
-               Phone = "#3498db", Eating = "#9b59b6", `No data` = "grey50")
+               Phone = "#3498db", Drinking = "#1abc9c", Eating = "#9b59b6", `No data` = "grey50")
 
 # Turn the behavior text saved in the database into one of the project's classes.
 classify <- function(b) {
   b <- as.character(b)
   out <- rep("Normal", length(b))
+  # LOCAL FIX: "no face" first, so "NO FACE - LOOK AWAY" (a lost face that raised the
+  # look-away alarm) ends up Distracted instead of "No data".
+  out[grepl("calibrating|no face", b, ignore.case = TRUE)] <- "No data"
   out[grepl("drowsy", b, ignore.case = TRUE)] <- "Drowsy"
   out[grepl("eating", b, ignore.case = TRUE)] <- "Eating"
+  out[grepl("drinking", b, ignore.case = TRUE)] <- "Drinking"
   out[grepl("phone", b, ignore.case = TRUE)] <- "Phone"
   out[grepl("look away", b, ignore.case = TRUE)] <- "Distracted"
-  out[grepl("calibrating|no face", b, ignore.case = TRUE)] <- "No data"
   factor(out, levels = CLASSES)
 }
 
@@ -181,8 +185,39 @@ label_map <- function(x) {
   out[k %in% c("drowsy", "drowsiness")] <- "Drowsy"
   out[k %in% c("distracted", "distraction", "look away", "looking away")] <- "Distracted"
   out[k %in% c("phone", "using phone", "phone use")] <- "Phone"
+  out[k %in% c("drinking", "drink")] <- "Drinking"
   out[k %in% "eating"] <- "Eating"
   out
+}
+
+# LOCAL FIX: score detections against labels the agreed way (project-memory.md, [eval] settings):
+#  - edge_drop: seconds within edge_drop_s of an act's start or end are not scored (label timing
+#    is never exact there);
+#  - hit window: a labeled second counts as a hit if the app gave that class anywhere within
+#    +-hit_window_s; otherwise the app's own class at that second is used.
+# Returns data.frame(second, truth, pred) of the scored seconds.
+score_labels <- function(ev_second, ev_cls, lab_second, lab_truth, hit_window_s, edge_drop_s) {
+  o <- order(lab_second); lab_second <- lab_second[o]; lab_truth <- lab_truth[o]
+  keep <- rep(TRUE, length(lab_second))
+  if (edge_drop_s > 0 && length(lab_second)) {
+    r <- rle(lab_truth); ends <- cumsum(r$lengths); starts <- ends - r$lengths + 1
+    for (k in seq_along(starts)) {
+      run_s <- lab_second[starts[k]:ends[k]]
+      near_edge <- run_s - lab_second[starts[k]] < edge_drop_s | lab_second[ends[k]] - run_s < edge_drop_s
+      keep[starts[k]:ends[k]] <- !near_edge
+    }
+  }
+  lab_second <- lab_second[keep]; lab_truth <- lab_truth[keep]
+  ev_cls <- as.character(ev_cls)
+  pred <- vapply(seq_along(lab_second), function(k) {
+    s <- lab_second[k]
+    at <- ev_cls[ev_second == s]
+    if (!length(at)) return(NA_character_)               # app saved nothing for that second
+    near <- ev_cls[abs(ev_second - s) <= hit_window_s]
+    if (lab_truth[k] %in% near) lab_truth[k] else at[1]
+  }, "")
+  ok <- !is.na(pred)
+  data.frame(second = lab_second[ok], truth = lab_truth[ok], pred = pred[ok], stringsAsFactors = FALSE)
 }
 
 plot_par <- function(...) par(bg = NA, fg = "grey70", col.axis = "grey70",
@@ -208,12 +243,23 @@ share_plot <- function(ev) {
 # Browser side: flicker-free live frame, alarm beep, and GPS location watcher.
 JS <- "
 $(function () {
+  // LOCAL FIX: status bar as page text (sharp at any size), updated with its picture
+  function setBar(b) {
+    var el = document.getElementById('live_bar');
+    if (!el) return;
+    if (!b || !b.state) { el.style.display = 'none'; return; }
+    el.className = 'live-bar' + (b.warn ? ' warn' : '');
+    el.querySelector('.st').textContent = b.state;
+    el.querySelector('.dt').textContent = b.details || '';
+    el.querySelector('.ft').textContent = b.features || '';
+    el.style.display = 'block';
+  }
   Shiny.addCustomMessageHandler('frame', function (m) {
     var img = document.getElementById('live_img');
     if (!img) return;
-    if (!m.src) { img.style.display = 'none'; img.removeAttribute('src'); return; }
+    if (!m.src) { img.style.display = 'none'; img.removeAttribute('src'); setBar(null); return; }
     var pre = new Image();
-    pre.onload = function () { img.src = m.src; img.style.display = 'block'; };
+    pre.onload = function () { img.src = m.src; img.style.display = 'block'; setBar(m.bar); };
     pre.src = m.src;
   });
   var ac = null;
@@ -223,11 +269,18 @@ $(function () {
     return ac;
   }
   document.addEventListener('click', audio);   // browsers need one click to allow sound
+  var playing = [];   // LOCAL FIX: sounds of the current beep, so it can be cut off
+  Shiny.addCustomMessageHandler('beep_stop', function (m) {
+    playing.forEach(function (o) { try { o.stop(); } catch (e) {} });
+    playing = [];
+  });
   Shiny.addCustomMessageHandler('beep', function (m) {
     var a = audio(); if (!a) return;
     var t = a.currentTime;
+    playing = [];
     [0, 0.3].forEach(function (off) {
       var o = a.createOscillator(), g = a.createGain();
+      playing.push(o);
       o.type = 'square'; o.frequency.value = 880;
       g.gain.setValueAtTime(0.0001, t + off);
       g.gain.exponentialRampToValueAtTime(0.25, t + off + 0.02);
@@ -249,6 +302,25 @@ $(function () {
       Shiny.setInputValue('geo_error', e.message, {priority: 'event'});
     }, {enableHighAccuracy: true, maximumAge: 30000, timeout: 30000});
   });
+  // LOCAL FIX: full screen for the live video (button or double-click; Esc leaves)
+  function fsElement() { return document.fullscreenElement || document.webkitFullscreenElement; }
+  function toggleFs() {
+    var box = document.getElementById('live_box');
+    if (!box) return;
+    if (fsElement()) {
+      (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    } else {
+      (box.requestFullscreen || box.webkitRequestFullscreen).call(box);
+    }
+  }
+  $(document).on('click', '#fs_btn', function (e) { e.stopPropagation(); toggleFs(); });
+  $(document).on('dblclick', '#live_box', toggleFs);
+  function fsLabel() {
+    var b = document.getElementById('fs_btn');
+    if (b) b.textContent = fsElement() ? '\\u2715 Exit full screen' : '\\u26F6 Full screen';
+  }
+  document.addEventListener('fullscreenchange', fsLabel);
+  document.addEventListener('webkitfullscreenchange', fsLabel);
 });
 "
 CSS <- "
@@ -257,6 +329,21 @@ CSS <- "
 .frame-msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
            color:#aaa;text-align:center;padding:1rem;pointer-events:none}
 .log-tail{max-height:160px;overflow:auto;font-size:.8rem;text-align:left;margin:.5rem 0 0}
+.fs-btn{position:absolute;top:8px;right:8px;z-index:2;border:0;border-radius:6px;padding:4px 10px;
+        background:rgba(0,0,0,.55);color:#eee;font-size:.85rem;cursor:pointer;opacity:.75}
+.fs-btn:hover{opacity:1}
+.live-bar{position:absolute;top:0;left:0;right:0;z-index:1;display:none;padding:.4rem .75rem;
+          background:rgba(18,18,18,.88);line-height:1.3;pointer-events:none}
+.live-bar .st{font-weight:700;font-size:1.05rem;color:#22dd22}
+.live-bar.warn .st{color:#ff3b3b}
+.live-bar .dt{font-size:.85rem;color:#f5f5f5}
+.live-bar .ft{font-size:.75rem;color:#b4d2dc}
+.frame-box:fullscreen .live-bar{padding:.8rem 1.4rem}
+.frame-box:fullscreen .live-bar .st{font-size:2.2rem}
+.frame-box:fullscreen .live-bar .dt{font-size:1.5rem}
+.frame-box:fullscreen .live-bar .ft{font-size:1.1rem}
+.frame-box:fullscreen{width:100vw;height:100vh;aspect-ratio:auto;border-radius:0;background:#000}
+.frame-box:-webkit-full-screen{width:100vw;height:100vh;aspect-ratio:auto;border-radius:0;background:#000}
 "
 DARK <- bs_theme(version = 5, bootswatch = "darkly")
 
@@ -304,9 +391,16 @@ monitor_ui <- page_sidebar(
   layout_columns(
     fill = FALSE, col_widths = c(6, 6),
     card(card_header("Camera"),
-         div(class = "frame-box",
+         div(class = "frame-box", id = "live_box",
              tags$img(id = "live_img", alt = "live camera frame"),
-             div(class = "frame-msg", textOutput("frame_msg", inline = TRUE)))),
+             # LOCAL FIX: status bar as sharp page text (was drawn into the small picture)
+             div(id = "live_bar", class = "live-bar",
+                 div(class = "st"), div(class = "dt"), div(class = "ft")),
+             div(class = "frame-msg", textOutput("frame_msg", inline = TRUE)),
+             # LOCAL FIX: full-screen button (also: double-click the video; Esc to leave)
+             tags$button(id = "fs_btn", type = "button", class = "fs-btn",
+                         title = "Full screen (double-click the video, Esc to leave)",
+                         "⛶ Full screen"))),
     card(card_header("Eye openness (last 60 s) - red = warning"),
          plotOutput("ear_plot", height = "260px"))
   ),
@@ -356,6 +450,7 @@ dashboard_ui <- page_sidebar(
         value_box("Drowsy seconds", textOutput("sv_drowsy"), theme = "secondary"),
         value_box("Look-away seconds", textOutput("sv_look"), theme = "secondary"),
         value_box("Phone seconds", textOutput("sv_phone"), theme = "secondary"),
+        value_box("Possible drinking seconds", textOutput("sv_drink"), theme = "secondary"),
         value_box("Possible eating seconds", textOutput("sv_eat"), theme = "secondary")
       ),
       layout_columns(
@@ -396,7 +491,7 @@ dashboard_ui <- page_sidebar(
         fill = FALSE, col_widths = c(5, 7),
         card(card_header("Labeled test data"),
           p("1. Select the session in the Session viewer. 2. Download the label template, correct the",
-            tags$code("label"), "column to what really happened (Normal, Drowsy, Distracted, Phone, Eating).",
+            tags$code("label"), "column to what really happened (Normal, Drowsy, Distracted, Phone, Drinking, Eating).",
             "3. Upload it here."),
           downloadButton("labels_template", "Download label template", class = "btn-outline-light btn-sm"),
           fileInput("labels_file", "Upload labeled CSV (second,label)", accept = ".csv")),
@@ -500,7 +595,7 @@ server <- function(input, output, session) {
     showNotification(paste("Signed in as", res$data$user$name), type = "message")
   })
   observeEvent(input$face_login, {
-    showNotification("Look at the camera - Face ID is scanning (up to 15 seconds)...",
+    showNotification("Look at the camera and blink once - Face ID is scanning (up to 15 seconds)...",
                      type = "message", duration = 8)
     res <- tryCatch(api_request("/api/auth/face-login", "POST", list(), timeout = 600),
                     error = function(e) NULL)
@@ -590,6 +685,7 @@ server <- function(input, output, session) {
   rv <- reactiveValues(id = NULL, source = "-")
   st <- new.env()
   st$last_frame <- ""; st$beeped <- -1
+  st$last_beep <- 0   # LOCAL FIX: time of the last beep (instant beeps from the 150 ms poller)
 
   running_v  <- reactiveVal(FALSE)
   busy_v     <- reactiveVal(FALSE)
@@ -675,7 +771,7 @@ server <- function(input, output, session) {
 
   # one poller: service state, newest frame, freshness
   observe({
-    invalidateLater(500)
+    invalidateLater(150)   # was 500: at most 2 new pictures/s on screen
     tok <- access_token()
     if (is.null(tok)) return()
     x <- tryCatch(api_request("/api/monitor/status", token = tok, timeout = 3), error = function(e) NULL)
@@ -698,10 +794,23 @@ server <- function(input, output, session) {
       fresh <- isTRUE(d$mine) && isTRUE(num(d$frame_age_s) < 5)
       if (!identical(d$frame, st$last_frame)) {
         st$last_frame <- d$frame
-        session$sendCustomMessage("frame", list(src = paste0("live/", d$frame)))
+        session$sendCustomMessage("frame", list(src = paste0("live/", d$frame), bar = d$overlay))
       }
     }
     fresh_v(fresh)
+    # LOCAL FIX: beep as soon as the camera process reports an alert (was: once per saved
+    # second, 1-3 s late). The double beep lasts ~0.55 s, so repeat at most every 0.6 s.
+    if (isTRUE(d$alert_now) && isTRUE(isolate(input$sound))) {
+      now <- as.numeric(Sys.time())
+      if (now - st$last_beep >= 0.6) {
+        st$last_beep <- now
+        session$sendCustomMessage("beep", list(go = TRUE))
+      }
+    } else if (st$last_beep > 0) {
+      # LOCAL FIX: alarm over -> cut the beep that is still playing (it ran on for up to 0.55 s)
+      st$last_beep <- 0
+      session$sendCustomMessage("beep_stop", list(go = TRUE))
+    }
   })
 
   # ------------------------------------------------ live events (database) ----
@@ -731,11 +840,8 @@ server <- function(input, output, session) {
     a <- isTRUE(num(l$alert) == 1)
     behavior_v(as.character(l$behavior))
     alert_v(a)
-    sec <- num(l$second)
-    if (a && isTRUE(isolate(input$sound)) && !isTRUE(sec == st$beeped)) {
-      st$beeped <- sec
-      session$sendCustomMessage("beep", list(go = TRUE))
-    }
+    # LOCAL FIX: the beep now comes from the live poller above (alert_now), not from here,
+    # so it is not 1-3 s late and does not double up.
   })
 
   output$v_cam <- renderText({
@@ -845,7 +951,8 @@ server <- function(input, output, session) {
     if (is.null(d) || is.null(d$sessions)) return(NULL)
     s <- d$sessions
     for (k in c("seq", "seconds", "samples", "warning_seconds", "lookaway_seconds", "phone_seconds",
-                "eating_seconds", "drowsy_seconds", "avg_ear", "start_latitude", "start_longitude"))
+                "eating_seconds", "drinking_seconds", "drowsy_seconds", "avg_ear", "start_latitude",
+                "start_longitude"))
       s[[k]] <- num(s[[k]])
     s
   })
@@ -938,7 +1045,7 @@ server <- function(input, output, session) {
     if (is.null(s)) return(msg_plot("No recorded sessions yet."))
     s <- s[order(s$seq), , drop = FALSE]
     m <- rbind(Drowsy = s$drowsy_seconds, Distracted = s$lookaway_seconds,
-               Phone = s$phone_seconds, Eating = s$eating_seconds)
+               Phone = s$phone_seconds, Drinking = s$drinking_seconds, Eating = s$eating_seconds)
     plot_par(mar = c(4, 4, 1, 1))
     barplot(m, names.arg = paste0("#", s$seq), col = CLASS_COL[rownames(m)], border = NA,
             xlab = "Session", ylab = "Seconds", legend.text = TRUE,
@@ -950,7 +1057,8 @@ server <- function(input, output, session) {
     x <- data.frame(
       `Session #` = o$seq, Started = o$started_at, Duration = vapply(o$seconds, fmt_dur, ""),
       Warnings = o$warning_seconds, Drowsy = o$drowsy_seconds, `Look away` = o$lookaway_seconds,
-      Phone = o$phone_seconds, Eating = o$eating_seconds, `Avg EAR` = round(o$avg_ear, 3),
+      Phone = o$phone_seconds, Drinking = o$drinking_seconds, Eating = o$eating_seconds,
+      `Avg EAR` = round(o$avg_ear, 3),
       Latitude = round(o$start_latitude, 5), Longitude = round(o$start_longitude, 5),
       check.names = FALSE)
     datatable(x, rownames = FALSE, selection = "single",
@@ -978,6 +1086,7 @@ server <- function(input, output, session) {
   output$sv_drowsy <- renderText(sv_metric("drowsy_seconds"))
   output$sv_look   <- renderText(sv_metric("lookaway_seconds"))
   output$sv_phone  <- renderText(sv_metric("phone_seconds"))
+  output$sv_drink  <- renderText(sv_metric("drinking_seconds"))
   output$sv_eat    <- renderText(sv_metric("eating_seconds"))
   output$sv_heading <- renderUI({
     x <- selected_session(); o <- ordered_sessions()
@@ -1109,17 +1218,20 @@ server <- function(input, output, session) {
     lab$truth  <- label_map(lab$label)
     lab$second <- num(lab$second)
     lab <- lab[!is.na(lab$truth) & is.finite(lab$second), , drop = FALSE]
-    m <- merge(data.frame(second = ev$second, pred = as.character(ev$cls)),
-               lab[, c("second", "truth")], by = "second")
+    hw <- num(cfg$eval$hit_window_s); ed <- num(cfg$eval$edge_drop_s)
+    m <- score_labels(num(ev$second), ev$cls, lab$second, lab$truth, hw, ed)
     validate(need(nrow(m) > 0, "No matching seconds between the CSV and the selected session."))
     lv <- CLASSES[CLASSES %in% c(m$truth, m$pred)]
     cm <- table(Truth = factor(m$truth, levels = lv), Predicted = factor(m$pred, levels = lv))
-    list(cm = cm, n = nrow(m), acc = sum(diag(cm)) / sum(cm))
+    list(cm = cm, n = nrow(m), acc = sum(diag(cm)) / sum(cm), hw = hw, ed = ed)
   })
   output$eval_summary <- renderUI({
     r <- eval_result()
     div(class = "alert alert-info",
-        tags$b(sprintf("Accuracy: %.1f%%", 100 * r$acc)), sprintf("  (%d labeled seconds compared)", r$n))
+        tags$b(sprintf("Accuracy: %.1f%%", 100 * r$acc)), sprintf("  (%d labeled seconds compared)", r$n),
+        tags$br(), tags$small(sprintf(
+          "A detection within ±%g s of the label counts as a hit; %g s at each act start/end is not scored.",
+          r$hw, r$ed)))
   })
   output$eval_cm <- renderDT({
     cm <- eval_result()$cm

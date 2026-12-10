@@ -93,6 +93,7 @@ def initialize():
         _add_column(db, "sessions", "start_longitude", "REAL")
         _add_column(db, "events", "latitude", "REAL")
         _add_column(db, "events", "longitude", "REAL")
+        _add_column(db, "events", "drinking_detected", "INTEGER NOT NULL DEFAULT 0")   # LOCAL FIX
         db.executescript("""
             CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_events_user_time ON events(user_id, timestamp);
@@ -145,11 +146,12 @@ def save_event(session_id, user_id, row):
     with connect() as db:
         db.execute("""INSERT INTO events
             (session_id,user_id,timestamp,second,behavior,confidence,alert,ear_mean,
-             blink_rate,look_direction,phone_detected,eating_detected,latitude,longitude)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             blink_rate,look_direction,phone_detected,eating_detected,drinking_detected,latitude,longitude)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                    (session_id, user_id, row["timestamp"], row["second"], row["behavior"],
                     row["confidence"], row["alert"], blank(row["ear_mean"]), blank(row["blink_rate"]),
-                    row["look_direction"], row["phone_detected"], row["eating_detected"], lat, lon))
+                    row["look_direction"], row["phone_detected"], row["eating_detected"],
+                    row.get("drinking_detected", 0), lat, lon))
         if lat is not None and lon is not None:
             db.execute("""UPDATE sessions SET start_latitude=?, start_longitude=?
                 WHERE session_id=? AND start_latitude IS NULL""", (lat, lon, session_id))

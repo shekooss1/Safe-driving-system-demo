@@ -5,6 +5,7 @@ Run by the Shiny app automatically, or by hand:  python -m dms.backend
 import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -197,6 +198,8 @@ def face_login():
         from .faceid import match
         result = match()
     except Exception as exc:
+        if "No blink seen" in str(exc):       # LOCAL FIX: liveness check failed, not an outage
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
         raise HTTPException(status_code=503, detail=f"Face ID is unavailable: {exc}") from exc
     if not result.startswith("USER:"):
         raise HTTPException(status_code=401, detail="No enrolled face matched an account.")
@@ -338,7 +341,8 @@ def monitor_status(user=Depends(require_user)):
     mine = st["owner"] == user["id"]
     out = {"running": st["running"], "mine": st["running"] and mine,
            "busy_other": st["running"] and not mine, "session_id": None, "source": None,
-           "started_at": None, "elapsed_s": None, "frame": None, "frame_age_s": None, "error": None}
+           "started_at": None, "elapsed_s": None, "frame": None, "frame_age_s": None, "error": None,
+           "alert_now": False}
     if not mine or not st["sid"]:
         return out
     out.update(session_id=st["sid"], source=st["source"], error=st["error"])
@@ -349,6 +353,11 @@ def monitor_status(user=Depends(require_user)):
         end = _parse(row["ended_at"]) if row["ended_at"] else datetime.now()
         out["elapsed_s"] = max(0, int((end - _parse(row["started_at"])).total_seconds()))
     _, live = _dirs()
+    out["alert_now"] = st["running"] and (live / "alert").exists()   # LOCAL FIX: instant beep
+    try:   # LOCAL FIX: status bar text, shown by the page as sharp text over the video
+        out["overlay"] = json.loads((live / f"overlay_{st['sid']}.json").read_text())
+    except (OSError, ValueError):
+        out["overlay"] = None
     frames = sorted(live.glob(f"frame_{st['sid']}_*.jpg"))
     if frames:
         try:
@@ -389,6 +398,7 @@ def dashboard_summary(user=Depends(require_user)):
             COALESCE(SUM(alert),0) AS warning_seconds,
             COALESCE(SUM(phone_detected),0) AS phone_seconds,
             COALESCE(SUM(eating_detected),0) AS possible_eating_seconds,
+            COALESCE(SUM(drinking_detected),0) AS possible_drinking_seconds,
             COALESCE(SUM(CASE WHEN behavior LIKE '%Drowsy%' THEN 1 ELSE 0 END),0) AS drowsy_seconds,
             COALESCE(SUM(CASE WHEN behavior LIKE '%LOOK AWAY%' THEN 1 ELSE 0 END),0) AS lookaway_seconds,
             COALESCE(MAX(id),0) AS latest_event_id
@@ -405,13 +415,15 @@ def dashboard_events(limit: int = 500, session_id: str | None = None, order: str
         if direction == "ASC":
             # oldest-first, but still the NEWEST `limit` rows
             rows = db.execute("""SELECT * FROM (SELECT id,session_id,timestamp,second,behavior,confidence,
-                alert,ear_mean,blink_rate,look_direction,phone_detected,eating_detected,latitude,longitude
+                alert,ear_mean,blink_rate,look_direction,phone_detected,eating_detected,drinking_detected,
+                latitude,longitude
                 FROM events WHERE user_id=? AND (? IS NULL OR session_id=?)
                 ORDER BY id DESC LIMIT ?) ORDER BY id ASC""",
                               (user["id"], session_id, session_id, limit)).fetchall()
         else:
             rows = db.execute("""SELECT id,session_id,timestamp,second,behavior,confidence,
-                alert,ear_mean,blink_rate,look_direction,phone_detected,eating_detected,latitude,longitude
+                alert,ear_mean,blink_rate,look_direction,phone_detected,eating_detected,drinking_detected,
+                latitude,longitude
                 FROM events WHERE user_id=? AND (? IS NULL OR session_id=?)
                 ORDER BY id DESC LIMIT ?""",
                               (user["id"], session_id, session_id, limit)).fetchall()
@@ -444,6 +456,7 @@ def dashboard_sessions(user=Depends(require_user)):
             COALESCE(SUM(CASE WHEN e.behavior LIKE '%LOOK AWAY%' THEN 1 ELSE 0 END),0) AS lookaway_seconds,
             COALESCE(SUM(e.phone_detected),0) AS phone_seconds,
             COALESCE(SUM(e.eating_detected),0) AS eating_seconds,
+            COALESCE(SUM(e.drinking_detected),0) AS drinking_seconds,
             COALESCE(SUM(CASE WHEN e.behavior LIKE '%Drowsy%' THEN 1 ELSE 0 END),0) AS drowsy_seconds,
             AVG(e.ear_mean) AS avg_ear,
             s.start_latitude, s.start_longitude

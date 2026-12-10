@@ -51,8 +51,11 @@ class EyeMonitor:
     def __init__(self, cfg: EyeSettings):
         self.cfg = cfg
         self.baseline: float | None = None
+        self.neutral_yaw = 0.0     # driver's forward pose, learned in the warm-up
+        self.neutral_pitch = 0.0
         self._t0: float | None = None
         self._warm: list[float] = []
+        self._warm_pose: list[tuple[float, float]] = []
         self._closed = False
         self._run_start = 0.0
         self._blink_times: deque[float] = deque()
@@ -71,11 +74,18 @@ class EyeMonitor:
         cfg = self.cfg
         if self._t0 is None:
             self._t0 = t
-        ear = mean_ear(face.points) if face is not None else math.nan
+        # LOCAL FIX: head turned or tilted far -> EAR stops meaning "eyes open". Side-on the eye
+        # width shrinks and EAR blows up; far up or down, open eyes look narrow and read as closed.
+        turned = face is not None and (
+            abs(face.yaw - self.neutral_yaw) > cfg.ear_max_yaw_deg
+            or abs(face.pitch - self.neutral_pitch) > cfg.ear_max_pitch_deg)  # nan -> False
+        ear = mean_ear(face.points) if face is not None and not turned else math.nan
 
         if self.calibrating:
             if not math.isnan(ear):
                 self._warm.append(ear)
+            if face is not None and math.isfinite(face.yaw) and math.isfinite(face.pitch):
+                self._warm_pose.append((face.yaw, face.pitch))
             if t - self._t0 >= cfg.warmup_s:
                 self._finish_warmup()
 
@@ -119,7 +129,12 @@ class EyeMonitor:
             self.baseline = statistics.median(self._warm)
         else:
             self.baseline = self.cfg.fallback_baseline
+        if self._warm_pose:
+            yaws, pitches = zip(*self._warm_pose)
+            self.neutral_yaw = statistics.median(yaws)
+            self.neutral_pitch = statistics.median(pitches)
         self._warm = []
+        self._warm_pose = []
 
     def _blink_rate(self, t: float) -> float:
         span = min(self.cfg.blink_window_s, t - self._t0)
@@ -133,7 +148,7 @@ class EyeMonitor:
         a.drowsy_frames += f.drowsy_sign
         a.last_rate = f.blink_rate
         a.max_closed_s = max(a.max_closed_s, f.closed_for_s)
-        if face is not None:
+        if face is not None and not math.isnan(f.ear):  # eyes seen (not lost, not turned away)
             a.face_frames += 1
             a.closed_frames += f.closed
             a.ears.append(f.ear)

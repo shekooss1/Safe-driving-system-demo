@@ -1,0 +1,73 @@
+# STARTER settings for the team repo (written locally on 2026-12-09; the repo had no settings file).
+# Keys match this repo's dms/settings.py. Values come from the original project settings unless
+# marked GUESS. Replace this file with the team's real one when you get it. Do not push.
+# Paths are relative to the repo root.
+
+[input]
+source = 0                 # webcam index (0, 1, ...) or a video file path
+
+[face]
+model_path = "data/models/face_landmarker.task"   # copy from D:\Statistics Project\data\models or run scripts/get_model.py
+min_detection_confidence = 0.5
+min_tracking_confidence = 0.5
+
+[eyes]
+warmup_s = 10.0            # learn this driver's normal EAR
+min_warmup_samples = 30    # fewer face frames than this -> use fallback_baseline
+fallback_baseline = 0.27   # EAR used before / without a warm-up
+closed_ratio = 0.75        # eyes "closed" when EAR < closed_ratio * baseline
+blink_min_s = 0.05         # shorter closed run = noise
+blink_max_s = 0.5          # longer closed run = not a blink, a drowsy sign
+blink_window_s = 30.0      # LOCAL FIX (was 60): window for blink rate; the warning clears sooner
+blink_rate_limit = 30.0    # blinks per minute above this = drowsy sign (LOCAL FIX: screen warning only, no beep)
+ear_max_yaw_deg = 25.0     # LOCAL FIX: head turned more than this from the warm-up pose -> EAR unknown (no false "closed")
+ear_max_pitch_deg = 25.0   # LOCAL FIX: head tilted up/down more than this from the warm-up pose -> EAR unknown
+
+[head]                     # this repo compares raw angles (no warm-up pose)
+yaw_limit_deg = 20.0       # LOCAL FIX (was 30): |yaw| above this = looking left/right
+pitch_down_deg = 15.0      # LOCAL FIX (was 20): pitch above this = "Down" (looking down reads positive)
+pitch_up_deg = 15.0        # LOCAL FIX (was a guessed 20): pitch below minus this = "Up"
+look_away_grace_s = 0.5    # LOCAL FIX: back to forward for less than this does not restart the look-away count
+# LOCAL FIX: eyes-only look away (head still, eyes turned). Rough eye angles from the iris
+# position, measured from the driver's own forward gaze learned in the warm-up. Guesses: tune live.
+gaze_side_deg = 25.0       # eyes turned left/right more than this = "Eyes left/right"
+gaze_down_deg = 20.0       # eyes lowered more than this = "Eyes down"
+gaze_up_deg = 20.0         # eyes raised more than this = "Eyes up"
+# LOCAL FIX: head past its limit but the eyes still on the road (eye reading within the head
+# limits) = not looking away. Only up to this head angle; beyond it the iris reading is unreliable.
+gaze_max_head_deg = 45.0
+# LOCAL FIX: the eyelid hides part of the iris when looking up/down, so that reading comes out
+# too small (eyes rolled far up read only -9). The up/down eye reading is multiplied by this.
+# Tune live: eyes clearly up/down should pass the gaze limits, eyes on the road should stay near 0.
+gaze_vertical_gain = 3.0
+
+[objects]
+model_path = "yolov8n.pt"            # in the repo root
+pose_model_path = "yolov8n-pose.pt"  # in the repo root (wrist near mouth = eating)
+min_score = 0.4
+near_face_scale = 1.5      # object box must touch face box grown by this factor
+infer_every_s = 1.0        # LOCAL SPEED FIX: run both YOLO models this often (code was 0.25 s)
+imgsz = 320                # LOCAL SPEED FIX: YOLO input size (default 640); smaller = faster, small objects harder
+
+[identity]
+similarity_threshold = 0.40  # LOCAL FIX: now actually used by dms/faceid.py (OpenCV suggests 0.363)
+require_blink = true         # LOCAL FIX: Face ID login needs one blink, so a photo cannot sign in
+
+[alerts]
+eyes_closed_s = 1.5
+look_away_s = 2.0
+phone_s = 2.0
+eating_s = 2.0             # GUESS: same as phone_s
+drinking_s = 2.0           # LOCAL FIX: cup/bottle near mouth with a wrist there for this long (same as eating_s)
+beep = true
+
+[flags]
+min_share = 0.5            # per-second flag = 1 when rule fired in >= this share of frames
+
+[eval]
+hit_window_s = 1.0         # app flag within +-1 s of true label = hit
+edge_drop_s = 1.0          # seconds dropped at each act start/end before scoring
+
+[log]
+dir = "data/logs"
+sessions_file = "data/sessions.csv"

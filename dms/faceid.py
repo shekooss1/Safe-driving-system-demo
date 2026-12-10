@@ -12,7 +12,7 @@ import urllib.request
 
 import numpy as np
 
-from . import storage
+from . import settings, storage
 from .settings import ROOT
 
 MODEL_DIR = ROOT / "data" / "models"
@@ -22,11 +22,47 @@ MODELS = {
     "face_recognition_sface_2021dec.onnx": BASE + "face_recognition_sface/face_recognition_sface_2021dec.onnx",
 }
 # SFace cosine similarity: OpenCV recommends 0.363 for "same person"; slightly stricter here.
+# LOCAL FIX: the value now comes from [identity] similarity_threshold in config/settings.toml
+# (it used to be fixed here and the setting was ignored). 0.40 is only the fallback.
 THRESHOLD = 0.40
+
+
+def _threshold():
+    try:
+        return settings.load().identity.similarity_threshold
+    except Exception:
+        return THRESHOLD
 
 
 class FaceAlreadyEnrolled(RuntimeError):
     """The face on camera already belongs to a different account (one face = one driver ID)."""
+
+
+class _BlinkCheck:
+    """LOCAL FIX: simple liveness check for Face ID login. A printed photo or a still picture on
+    a screen cannot blink, so login needs one blink: EAR drops well below this person's open-eye
+    EAR and comes back up."""
+
+    def __init__(self):
+        self.ears = []
+        self.was_closed = False
+        self.done = False
+
+    def update(self, face):
+        if self.done or face is None:
+            return
+        from .eyes import mean_ear
+        ear = mean_ear(face.points)
+        if not np.isfinite(ear):
+            return
+        self.ears.append(ear)
+        if len(self.ears) < 5:
+            return
+        open_ear = float(np.percentile(self.ears, 90))      # eyes are open most of the time
+        if ear < 0.7 * open_ear:
+            self.was_closed = True
+        elif self.was_closed and ear > 0.85 * open_ear:
+            self.done = True
 
 
 def _similarity(a, b):
@@ -65,36 +101,50 @@ def _open_camera(cv2, index):
     raise RuntimeError(f"Cannot open camera {index}. Close other apps using it and try again.")
 
 
-def capture_embedding(camera_index=0, seconds=12):
+def capture_embedding(camera_index=0, seconds=12, require_blink=False):
     import cv2
     if not (hasattr(cv2, "FaceDetectorYN") and hasattr(cv2, "FaceRecognizerSF")):
         raise RuntimeError("This OpenCV build has no face recognition. Run: python -m pip install -U opencv-python")
     detector = cv2.FaceDetectorYN.create(_model_file("face_detection_yunet_2023mar.onnx"), "",
                                          (320, 320), 0.8, 0.3, 5000)
     recognizer = cv2.FaceRecognizerSF.create(_model_file("face_recognition_sface_2021dec.onnx"), "")
+    tracker, blink = None, _BlinkCheck()
+    if require_blink:                       # LOCAL FIX: liveness check needs eye landmarks
+        from .face import FaceTracker
+        tracker = FaceTracker(settings.load().face)
     camera = _open_camera(cv2, camera_index)
     samples = []
     started = time.monotonic()
     try:
-        while time.monotonic() - started < seconds and len(samples) < 15:
+        while time.monotonic() - started < seconds and not (
+                len(samples) >= 15 and (blink.done or not require_blink)):
             ok, frame = camera.read()
             if not ok:
                 time.sleep(0.1)
                 continue
-            detector.setInputSize((frame.shape[1], frame.shape[0]))
-            _, faces = detector.detect(frame)
-            if faces is not None and len(faces):
-                face = max(faces, key=lambda f: f[2] * f[3])      # biggest face
-                if face[-1] >= 0.9:                                # detection score
-                    feat = recognizer.feature(recognizer.alignCrop(frame, face))
-                    emb = np.asarray(feat, dtype=np.float32).reshape(-1)
-                    if emb.size:
-                        samples.append(emb / max(float(np.linalg.norm(emb)), 1e-12))
-            time.sleep(0.1)
+            if tracker is not None:
+                blink.update(tracker.process(frame, time.monotonic() - started))
+            if len(samples) < 15:
+                detector.setInputSize((frame.shape[1], frame.shape[0]))
+                _, faces = detector.detect(frame)
+                if faces is not None and len(faces):
+                    face = max(faces, key=lambda f: f[2] * f[3])      # biggest face
+                    if face[-1] >= 0.9:                                # detection score
+                        feat = recognizer.feature(recognizer.alignCrop(frame, face))
+                        emb = np.asarray(feat, dtype=np.float32).reshape(-1)
+                        if emb.size:
+                            samples.append(emb / max(float(np.linalg.norm(emb)), 1e-12))
+            if not require_blink:
+                time.sleep(0.1)             # a blink is short: no pauses while checking for one
     finally:
         camera.release()
+        if tracker is not None:
+            tracker.close()
     if len(samples) < 3:
         raise RuntimeError("Could not collect enough clear face samples. Face the camera in good light and try again.")
+    if require_blink and not blink.done:
+        raise RuntimeError("No blink seen. Look at the camera and blink once during Face ID login "
+                           "(this stops a photo from signing in).")
     average = np.mean(samples, axis=0)
     average /= max(float(np.linalg.norm(average)), 1e-12)
     return average
@@ -109,7 +159,7 @@ def enroll(user_id, camera_index=0):
         for row in others:
             try:
                 known = np.asarray(json.loads(row["face_embedding"]), dtype=np.float32)
-                if known.shape == emb.shape and _similarity(emb, known) >= THRESHOLD:
+                if known.shape == emb.shape and _similarity(emb, known) >= _threshold():
                     raise FaceAlreadyEnrolled("This face is already registered to another driver account.")
             except (ValueError, TypeError, ZeroDivisionError):
                 continue
@@ -122,12 +172,13 @@ def enroll(user_id, camera_index=0):
 
 def match(camera_index=0, threshold=None):
     storage.initialize()
-    threshold = THRESHOLD if threshold is None else threshold
+    threshold = _threshold() if threshold is None else threshold
     with storage.connect() as db:
         rows = db.execute("SELECT id,face_embedding FROM users WHERE face_embedding IS NOT NULL").fetchall()
     if not rows:
         return "NO_MATCH"
-    probe = capture_embedding(camera_index)
+    probe = capture_embedding(camera_index, seconds=15,
+                              require_blink=settings.load().identity.require_blink)
     best_id, best_score = None, -1.0
     for row in rows:
         try:
