@@ -101,13 +101,207 @@ def _open_camera(cv2, index):
     raise RuntimeError(f"Cannot open camera {index}. Close other apps using it and try again.")
 
 
-def capture_embedding(camera_index=0, seconds=12, require_blink=False):
-    import cv2
+class FaceCheckFailed(RuntimeError):
+    """LOCAL FIX: the snapshots were not good enough (no clear face, no blink): the user can retry."""
+
+
+def _models(cv2):
     if not (hasattr(cv2, "FaceDetectorYN") and hasattr(cv2, "FaceRecognizerSF")):
         raise RuntimeError("This OpenCV build has no face recognition. Run: python -m pip install -U opencv-python")
     detector = cv2.FaceDetectorYN.create(_model_file("face_detection_yunet_2023mar.onnx"), "",
                                          (320, 320), 0.8, 0.3, 5000)
     recognizer = cv2.FaceRecognizerSF.create(_model_file("face_recognition_sface_2021dec.onnx"), "")
+    return detector, recognizer
+
+
+DETECT_WIDTH = 320    # LOCAL FIX: find faces on a small copy (4x faster); the sample still uses the full frame
+
+
+def _clear_faces(detector, frame):
+    """All faces YuNet finds in a BGR frame, biggest first, in full-frame coordinates."""
+    import cv2
+    h, w = frame.shape[:2]
+    scale = min(1.0, DETECT_WIDTH / w)
+    small = frame if scale == 1.0 else cv2.resize(frame, (round(w * scale), round(h * scale)))
+    detector.setInputSize((small.shape[1], small.shape[0]))
+    _, faces = detector.detect(small)
+    if faces is None:
+        return []
+    faces = faces.copy()
+    faces[:, :14] /= scale          # box + 5 landmarks back to full size (last value = score)
+    return sorted(faces, key=lambda f: -f[2] * f[3])
+
+
+def _feature(recognizer, frame, face):
+    emb = np.asarray(recognizer.feature(recognizer.alignCrop(frame, face)), dtype=np.float32).reshape(-1)
+    return emb / max(float(np.linalg.norm(emb)), 1e-12) if emb.size else None
+
+
+def _embed_one(detector, recognizer, frame):
+    """Normalised embedding of the biggest clear face in a BGR frame, or None."""
+    faces = _clear_faces(detector, frame)
+    if not faces or faces[0][-1] < 0.9:               # detection score
+        return None
+    return _feature(recognizer, frame, faces[0])
+
+
+# LOCAL FIX: random head-movement challenge, so photos or one prepared video cannot pass.
+# The backend picks TWO different movements in a random order (4 x 3 = 12 combinations) just
+# before the capture. Only those two may be done, in that order. pitch > 0 means looking down.
+CHALLENGES = {"side": "turn your head to the side and back",
+              "up": "look up and back",
+              "down": "look down and back",
+              "tilt": "tilt your head toward a shoulder and back"}
+MOVE_DEG = 12.0        # each asked movement must reach this, from the start pose
+FRONTAL_DEG = 10.0     # only frames this close to the start pose give face samples
+MIN_FACE_PX = 70       # faces narrower than this are too far for a good sample
+
+
+def _movements(poses, start):
+    """Per frame, how far the head moved in each challenge direction from the start pose."""
+    y0, p0, r0 = start
+    return [{"side": abs(y - y0), "up": p0 - p, "down": p - p0, "tilt": abs(r - r0)} for y, p, r in poses]
+
+
+def check_challenge(poses, steps):
+    """Raise FaceCheckFailed unless the movements `steps` were done, in that order, and no other.
+    poses: (yaw, pitch, roll) per frame in time order."""
+    start = tuple(float(np.median([q[k] for q in poses[:8]])) for k in range(3))   # the first frames
+    moves = _movements(poses, start)
+    first = {}
+    for i, m in enumerate(moves):
+        for kind, deg in m.items():
+            if deg >= MOVE_DEG and kind not in first:
+                first[kind] = i
+    said = " then ".join(CHALLENGES[k] for k in steps)
+    missing = [k for k in steps if k not in first]
+    if missing:
+        raise FaceCheckFailed(f"The head movement was not seen. Do this: {said}.")
+    extra = [k for k in first if k not in steps]
+    if extra:
+        raise FaceCheckFailed(f"A movement that was not asked was seen. Do only this: {said}.")
+    if any(first[a] >= first[b] for a, b in zip(steps, steps[1:])):
+        raise FaceCheckFailed(f"The movements were not in the order asked. Do this: {said}.")
+    return start
+
+
+def embed_frames(frames, require_blink=False, challenge=None):
+    """LOCAL FIX: face from browser snapshots (BGR frames in time order, ~0.1 s apart), as in DMS v4.
+
+    Liveness: a blink AND the random head movements `challenge` (list, in order), with ONE face in
+    view the whole time (a photo swap or a second face fails). The face sample is the average of
+    the clear frames taken near the start pose (turned frames would blur the sample)."""
+    import cv2
+    from .face import FaceTracker
+    detector, recognizer = _models(cv2)
+    blink = _BlinkCheck()
+    tracker = FaceTracker(settings.load().face)
+    shots, missing, two_faces = [], 0, 0      # shots: (embedding or None, (yaw, pitch, roll), face width)
+    try:
+        for i, frame in enumerate(frames):
+            face = tracker.process(frame, i * 0.1)
+            faces = _clear_faces(detector, frame)
+            if face is None or not faces:
+                missing += 1
+                continue
+            if len(faces) > 1 and faces[1][-1] >= 0.9 and faces[1][2] > 0.5 * faces[0][2]:
+                two_faces += 1
+            blink.update(face)
+            emb = _feature(recognizer, frame, faces[0]) if faces[0][-1] >= 0.9 else None
+            shots.append((emb, (face.yaw, face.pitch, face.roll), float(faces[0][2])))
+    finally:
+        tracker.close()
+    if len([s for s in shots if s[0] is not None]) < 3:
+        raise FaceCheckFailed("No clear face found. Face the camera in good light, one person only, and try again.")
+    if two_faces:
+        raise FaceCheckFailed("More than one face was in view. Only the driver should be in the picture.")
+    if missing > 0.1 * len(frames):
+        raise FaceCheckFailed("Your face left the picture during the check. Keep it in view the whole time.")
+    if np.median([s[2] for s in shots]) < MIN_FACE_PX:
+        raise FaceCheckFailed("You are too far from the camera. Move closer and try again.")
+    good = [(e, q) for e, q, _ in shots if all(np.isfinite(q))]
+    if not good:
+        raise FaceCheckFailed("Your head position could not be read. Face the camera and try again.")
+    poses = [q for _, q in good]
+    if challenge:
+        start = check_challenge(poses, list(challenge))
+    else:
+        start = tuple(float(np.median([q[k] for q in poses[:8]])) for k in range(3))
+    if require_blink and not blink.done:
+        raise FaceCheckFailed("No blink seen. Blink at least once while it captures "
+                              "(this stops a photo from being used).")
+    samples = [e for e, q in good if e is not None
+               and max(abs(q[0] - start[0]), abs(q[1] - start[1]), abs(q[2] - start[2])) <= FRONTAL_DEG]
+    if len(samples) < 3:
+        raise FaceCheckFailed("Not enough frames facing the camera. Start and end facing the camera.")
+    average = np.mean(samples, axis=0)
+    return average / max(float(np.linalg.norm(average)), 1e-12)
+
+
+# LOCAL FIX: an account keeps up to `gallery_size` face samples (JSON list of vectors; an old
+# single vector still reads). Login compares with the closest one, so a sample from another
+# distance or light, added after a good login, makes later logins easier there.
+def _vectors(text):
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    if data and isinstance(data[0], (int, float)):
+        data = [data]
+    return [np.asarray(v, dtype=np.float32) for v in data if isinstance(v, list)]
+
+
+def best_similarity(emb, text):
+    scores = [_similarity(emb, v) for v in _vectors(text) if v.shape == emb.shape and np.linalg.norm(v) > 0]
+    return max(scores, default=-1.0)
+
+
+def face_owner(emb, exclude_id=None):
+    """LOCAL FIX: id of an account (other than exclude_id) whose saved face matches emb, or None."""
+    with storage.connect() as db:
+        rows = db.execute("SELECT id,face_embedding FROM users WHERE face_embedding IS NOT NULL AND id IS NOT ?",
+                          (exclude_id,)).fetchall()
+    for row in rows:
+        if best_similarity(emb, row["face_embedding"]) >= _threshold():
+            return row["id"]
+    return None
+
+
+def verify_user(user_id, emb, threshold=None):
+    """LOCAL FIX: 1:1 login check. Returns (has_saved_face, matches, best similarity)."""
+    threshold = _threshold() if threshold is None else threshold
+    with storage.connect() as db:
+        row = db.execute("SELECT face_embedding FROM users WHERE id=?", (user_id,)).fetchone()
+    if row is None or row["face_embedding"] is None:
+        return False, False, -1.0
+    score = best_similarity(emb, row["face_embedding"])
+    return True, score >= threshold, score
+
+
+def save_face(user_id, emb):
+    """A new face (create account / update face): the samples start over from this one."""
+    with storage.connect() as db:
+        db.execute("UPDATE users SET face_embedding=? WHERE id=?", (json.dumps([emb.tolist()]), user_id))
+
+
+def remember_face(user_id, emb, score):
+    """After a GOOD login (password + face): keep this sample too if it looks different enough
+    from the saved ones (another distance or light). The first (enrolled) sample is always kept."""
+    cfg = settings.load().identity
+    if score >= cfg.sample_new_below:
+        return False
+    with storage.connect() as db:
+        row = db.execute("SELECT face_embedding FROM users WHERE id=?", (user_id,)).fetchone()
+        kept = [v.tolist() for v in _vectors(row["face_embedding"])] if row else []
+        kept = (kept[:1] + kept[1:][-(cfg.face_samples - 2):] if len(kept) >= cfg.face_samples else kept)
+        kept.append(emb.tolist())
+        db.execute("UPDATE users SET face_embedding=? WHERE id=?", (json.dumps(kept), user_id))
+    return True
+
+
+def capture_embedding(camera_index=0, seconds=12, require_blink=False):
+    import cv2
+    detector, recognizer = _models(cv2)
     tracker, blink = None, _BlinkCheck()
     if require_blink:                       # LOCAL FIX: liveness check needs eye landmarks
         from .face import FaceTracker
@@ -125,15 +319,9 @@ def capture_embedding(camera_index=0, seconds=12, require_blink=False):
             if tracker is not None:
                 blink.update(tracker.process(frame, time.monotonic() - started))
             if len(samples) < 15:
-                detector.setInputSize((frame.shape[1], frame.shape[0]))
-                _, faces = detector.detect(frame)
-                if faces is not None and len(faces):
-                    face = max(faces, key=lambda f: f[2] * f[3])      # biggest face
-                    if face[-1] >= 0.9:                                # detection score
-                        feat = recognizer.feature(recognizer.alignCrop(frame, face))
-                        emb = np.asarray(feat, dtype=np.float32).reshape(-1)
-                        if emb.size:
-                            samples.append(emb / max(float(np.linalg.norm(emb)), 1e-12))
+                emb = _embed_one(detector, recognizer, frame)
+                if emb is not None:
+                    samples.append(emb)
             if not require_blink:
                 time.sleep(0.1)             # a blink is short: no pauses while checking for one
     finally:
@@ -153,20 +341,9 @@ def capture_embedding(camera_index=0, seconds=12, require_blink=False):
 def enroll(user_id, camera_index=0):
     storage.initialize()
     emb = capture_embedding(camera_index)
-    with storage.connect() as db:
-        others = db.execute("SELECT id,face_embedding FROM users WHERE face_embedding IS NOT NULL AND id<>?",
-                            (user_id,)).fetchall()
-        for row in others:
-            try:
-                known = np.asarray(json.loads(row["face_embedding"]), dtype=np.float32)
-                if known.shape == emb.shape and _similarity(emb, known) >= _threshold():
-                    raise FaceAlreadyEnrolled("This face is already registered to another driver account.")
-            except (ValueError, TypeError, ZeroDivisionError):
-                continue
-        cur = db.execute("UPDATE users SET face_embedding=? WHERE id=?",
-                         (json.dumps(emb.tolist()), user_id))
-        if cur.rowcount != 1:
-            raise RuntimeError("Account was not found")
+    if face_owner(emb, exclude_id=user_id) is not None:     # LOCAL FIX: multi-sample format
+        raise FaceAlreadyEnrolled("This face is already registered to another driver account.")
+    save_face(user_id, emb)
     return "ENROLLED"
 
 
@@ -181,13 +358,7 @@ def match(camera_index=0, threshold=None):
                               require_blink=settings.load().identity.require_blink)
     best_id, best_score = None, -1.0
     for row in rows:
-        try:
-            known = np.asarray(json.loads(row["face_embedding"]), dtype=np.float32)
-            if known.shape != probe.shape:       # embedding from an older Face ID engine
-                continue
-            score = _similarity(probe, known)
-        except (ValueError, TypeError, ZeroDivisionError):
-            continue
+        score = best_similarity(probe, row["face_embedding"])   # LOCAL FIX: multi-sample format
         if score > best_score:
             best_id, best_score = row["id"], score
     if best_id is None or best_score < threshold:

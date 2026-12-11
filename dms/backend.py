@@ -30,15 +30,35 @@ PBKDF2_ROUNDS = 600_000
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
+# LOCAL FIX: face required for accounts, as in DMS v4. The browser sends JPEG snapshots (base64).
+MAX_FRAMES, MAX_FRAME_BYTES = 100, 600_000   # 8 s at 10 per second
+
+
 class Register(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     name: str = Field(default="", max_length=100)
     password: str = Field(min_length=8, max_length=256)
+    frames: list[str] = Field(min_length=3, max_length=MAX_FRAMES)
+    challenge_id: str = Field(min_length=8, max_length=64)   # LOCAL FIX: from /api/auth/challenge
 
 
 class Login(BaseModel):
     identifier: str = Field(min_length=1, max_length=254)   # email (or an old username)
     password: str = Field(min_length=1, max_length=256)
+    frames: list[str] = Field(min_length=3, max_length=MAX_FRAMES)
+    challenge_id: str = Field(min_length=8, max_length=64)   # LOCAL FIX: from /api/auth/challenge
+
+
+class FaceIn(BaseModel):
+    frames: list[str] = Field(min_length=3, max_length=MAX_FRAMES)
+    challenge_id: str = Field(min_length=8, max_length=64)   # LOCAL FIX: from /api/auth/challenge
+
+
+class ResetIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    new_password: str = Field(min_length=8, max_length=256)
+    frames: list[str] = Field(min_length=3, max_length=MAX_FRAMES)
+    challenge_id: str = Field(min_length=8, max_length=64)   # LOCAL FIX: from /api/auth/challenge
 
 
 class LocationIn(BaseModel):
@@ -76,6 +96,77 @@ def _verify_password(password, stored):
         except Exception:
             return False
     return False
+
+
+_DUMMY_HASH = _hash_password(secrets.token_urlsafe(12))   # same timing for unknown emails
+# LOCAL FIX: tries per email. Every face check (challenge) costs one try when it is handed out,
+# whether it is used or not, so asking again until a prepared movement comes up is not free.
+# MAX_TRIES tries -> lock; each new lock is LOCK_GROWTH times longer (5 min, 15 min, 45 min, ...,
+# at most 24 h). A successful login / reset clears it. Kept in memory: restarting the app clears it.
+MAX_TRIES, FIRST_LOCK_S, LOCK_GROWTH, MAX_LOCK_S = 5, 300, 3, 24 * 3600
+_fails = {}               # email -> {"count": tries since the last lock, "until": lock end, "level": locks so far}
+
+
+def _check_lock(email):
+    left = _fails.get(email, {}).get("until", 0.0) - time.time()
+    if left > 0:
+        raise HTTPException(status_code=429, detail=f"Too many attempts for this account. Try again in "
+                                                    f"{max(1, round(left / 60))} minute(s).")
+
+
+def _fail(email):
+    f = _fails.setdefault(email, {"count": 0, "until": 0.0, "level": 0})
+    f["count"] += 1
+    if f["count"] >= MAX_TRIES:
+        f["until"] = time.time() + min(MAX_LOCK_S, FIRST_LOCK_S * LOCK_GROWTH ** f["level"])
+        f["level"] += 1
+        f["count"] = 0
+
+
+_challenges = {}          # LOCAL FIX: challenge id -> (steps, email, expires)
+CHALLENGE_S = 120
+
+
+def _use_challenge(challenge_id, email):
+    """One use only, only for this email, and only for a short time."""
+    now = time.time()
+    for k in [k for k, (_, _, exp) in _challenges.items() if exp < now]:
+        _challenges.pop(k, None)
+    steps, owner, _ = _challenges.pop(challenge_id, (None, None, 0))
+    if steps is None or owner != email:
+        raise HTTPException(status_code=422, detail="The face check expired. Press the button again.")
+    return steps
+
+
+def _face(frames, challenge_id, email):
+    """LOCAL FIX: decode the browser snapshots and return the face embedding (after the liveness checks)."""
+    return _face_checked(frames, _use_challenge(challenge_id, email))
+
+
+def _face_checked(frames, challenge):
+    import cv2
+    import numpy as np
+    from . import faceid
+    images = []
+    for f in frames:
+        if "," in f[:64]:
+            f = f.split(",", 1)[1]                 # strip "data:image/jpeg;base64,"
+        try:
+            blob = base64.b64decode(f, validate=True)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="A face image could not be read.")
+        if len(blob) > MAX_FRAME_BYTES:
+            raise HTTPException(status_code=413, detail="Face images are too large (max 600 kB each).")
+        img = cv2.imdecode(np.frombuffer(blob, np.uint8), cv2.IMREAD_COLOR)
+        if img is not None:
+            images.append(img)
+    try:
+        return faceid, faceid.embed_frames(images, require_blink=settings.load().identity.require_blink,
+                                           challenge=challenge)
+    except faceid.FaceCheckFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Face ID is unavailable: {exc}") from exc
 
 
 # ---------------------------------------------------------------- tokens ----
@@ -125,9 +216,22 @@ def require_user(credentials: HTTPAuthorizationCredentials | None = Depends(bear
     return user
 
 
+def _warm_face_check():
+    """LOCAL FIX: load the face libraries in the background at start-up, so the first login does
+    not wait ~4 s for them."""
+    try:
+        import cv2
+        import numpy as np
+        from . import faceid
+        faceid.embed_frames([np.zeros((48, 64, 3), np.uint8)] * 3)
+    except Exception:
+        pass          # e.g. "no clear face": the libraries are loaded, which is all we wanted
+
+
 @app.on_event("startup")
 def startup():
     storage.initialize()
+    threading.Thread(target=_warm_face_check, daemon=True).start()
 
 
 @app.get("/api/health")
@@ -136,22 +240,42 @@ def health():
 
 
 # ------------------------------------------------------------------ auth ----
+class ChallengeIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+@app.post("/api/auth/challenge")
+def face_challenge(body: ChallengeIn):
+    """LOCAL FIX: two different random head movements, in order, for the next face capture of
+    this email (with a blink). Handing one out costs one try for this email."""
+    from .faceid import CHALLENGES
+    email = body.email.strip().lower()
+    _check_lock(email)
+    _fail(email)                                  # a try is spent now; success clears it
+    steps = secrets.SystemRandom().sample(sorted(CHALLENGES), 2)
+    challenge_id = secrets.token_urlsafe(16)
+    _challenges[challenge_id] = (steps, email, time.time() + CHALLENGE_S)
+    return {"challenge_id": challenge_id, "steps": steps, "texts": [CHALLENGES[k] for k in steps]}
+
+
 @app.post("/api/auth/register", status_code=201)
 def register(body: Register):
     email = body.email.strip().lower()
     if not EMAIL_RE.match(email):
         raise HTTPException(status_code=422, detail="Enter a valid email address.")
     storage.initialize()
+    with storage.connect() as db:
+        if db.execute("SELECT 1 FROM users WHERE lower(email)=? OR username=?", (email, email)).fetchone():
+            raise HTTPException(status_code=409, detail="That email is already registered. Use Log in.")
+    faceid, emb = _face(body.frames, body.challenge_id, email)   # LOCAL FIX: a face is required for every account
+    if faceid.face_owner(emb) is not None:
+        raise HTTPException(status_code=409, detail="This face is already registered to another account.")
     try:
         with storage.connect() as db:
-            exists = db.execute("SELECT 1 FROM users WHERE lower(email)=? OR username=?",
-                                (email, email)).fetchone()
-            if exists:
-                raise HTTPException(status_code=409,
-                                    detail="That email is already registered. Use Log in.")
             cursor = db.execute(
-                "INSERT INTO users(username,email,full_name,password_hash) VALUES(?,?,?,?)",
-                (email, email, body.name.strip() or None, _hash_password(body.password)))
+                "INSERT INTO users(username,email,full_name,password_hash,face_embedding) VALUES(?,?,?,?,?)",
+                (email, email, body.name.strip() or None, _hash_password(body.password),
+                 json.dumps([emb.tolist()])))
             user_id = cursor.lastrowid
     except HTTPException:
         raise
@@ -159,18 +283,56 @@ def register(body: Register):
         if "unique constraint" in str(exc).lower():
             raise HTTPException(status_code=409, detail="That email is already registered. Use Log in.") from exc
         raise HTTPException(status_code=500, detail=f"Account database could not save the account: {exc}") from exc
+    _fails.pop(email, None)
     return _login_result(user_id)
 
 
 @app.post("/api/auth/login")
 def login(body: Login):
     ident = body.identifier.strip().lower()
+    # LOCAL FIX: this attempt's try was counted when its face check (challenge) was handed out.
+    challenge = _use_challenge(body.challenge_id, ident)
     with storage.connect() as db:
         row = db.execute("SELECT id,password_hash FROM users WHERE lower(email)=? OR username=?",
                          (ident, ident)).fetchone()
-    if row is None or not _verify_password(body.password, row["password_hash"]):
+    if not _verify_password(body.password, row["password_hash"] if row else _DUMMY_HASH) or row is None:
         raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+    # LOCAL FIX: login = email + password + face (1:1 check against this account's saved face).
+    faceid, emb = _face_checked(body.frames, challenge)
+    has_face, ok, score = faceid.verify_user(row["id"], emb)
+    if not has_face:
+        # an account made before faces were required: this login saves the face
+        if faceid.face_owner(emb, exclude_id=row["id"]) is not None:
+            raise HTTPException(status_code=409, detail="This face is already registered to another account.")
+        faceid.save_face(row["id"], emb)
+        _fails.pop(ident, None)
+        return {**_login_result(row["id"]), "face_added": True}
+    if not ok:
+        raise HTTPException(status_code=401, detail="Your face did not match this account. "
+                                                    "Use better light and look straight at the camera.")
+    _fails.pop(ident, None)
+    faceid.remember_face(row["id"], emb, score)   # LOCAL FIX: learn other distances / light over time
     return _login_result(row["id"])
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(body: ResetIn):
+    """LOCAL FIX: forgotten password. Proof = the face saved on THIS account (with the blink check),
+    matched more strictly than at login because there is no password. Same lock as login."""
+    email = body.email.strip().lower()
+    with storage.connect() as db:
+        row = db.execute("SELECT id FROM users WHERE lower(email)=? OR username=?", (email, email)).fetchone()
+    faceid, emb = _face(body.frames, body.challenge_id, email)   # read the face even for an unknown email (same timing)
+    ok = row is not None and faceid.verify_user(
+        row["id"], emb, threshold=settings.load().identity.reset_threshold)[1]
+    if not ok:
+        raise HTTPException(status_code=401, detail="The email and face did not match an account with a saved face. "
+                                                    "Use better light and look straight at the camera.")
+    with storage.connect() as db:
+        db.execute("UPDATE users SET password_hash=? WHERE id=?", (_hash_password(body.new_password), row["id"]))
+        db.execute("DELETE FROM api_tokens WHERE user_id=?", (row["id"],))   # sign out old sessions
+    _fails.pop(email, None)
+    return {"status": "password_changed"}
 
 
 @app.post("/api/auth/logout")
@@ -190,38 +352,14 @@ def me(user=Depends(require_user)):
     return {k: v for k, v in user.items() if k != "token_hash"}
 
 
-@app.post("/api/auth/face-login")
-def face_login():
-    if _status_raw()["running"]:
-        raise HTTPException(status_code=409, detail="The camera is busy with a monitoring session. Stop it first.")
-    try:
-        from .faceid import match
-        result = match()
-    except Exception as exc:
-        if "No blink seen" in str(exc):       # LOCAL FIX: liveness check failed, not an outage
-            raise HTTPException(status_code=401, detail=str(exc)) from exc
-        raise HTTPException(status_code=503, detail=f"Face ID is unavailable: {exc}") from exc
-    if not result.startswith("USER:"):
-        raise HTTPException(status_code=401, detail="No enrolled face matched an account.")
-    user_id = int(result.split(":", 1)[1])
-    with storage.connect() as db:
-        row = db.execute("SELECT id FROM users WHERE id=?", (user_id,)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=401, detail="The matched account no longer exists.")
-    return _login_result(user_id)
-
-
+# LOCAL FIX: face-only login (/api/auth/face-login) removed, as in DMS v4: login now needs
+# email + password + face. Updating the saved face takes browser snapshots like login does.
 @app.post("/api/auth/face-enroll")
-def face_enroll(user=Depends(require_user)):
-    if _status_raw()["running"]:
-        raise HTTPException(status_code=409, detail="Stop monitoring before enrolling Face ID (the camera is in use).")
-    try:
-        from .faceid import enroll, FaceAlreadyEnrolled
-        enroll(user["id"], camera_index=0)
-    except FaceAlreadyEnrolled as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+def face_enroll(body: FaceIn, user=Depends(require_user)):
+    faceid, emb = _face(body.frames, body.challenge_id, user["email"].lower())
+    if faceid.face_owner(emb, exclude_id=user["id"]) is not None:
+        raise HTTPException(status_code=409, detail="This face is already registered to another account.")
+    faceid.save_face(user["id"], emb)
     return {"status": "enrolled"}
 
 

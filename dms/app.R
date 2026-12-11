@@ -302,6 +302,84 @@ $(function () {
       Shiny.setInputValue('geo_error', e.message, {priority: 'event'});
     }, {enableHighAccuracy: true, maximumAge: 30000, timeout: 30000});
   });
+  // LOCAL FIX: face capture in the browser for login / create account / update face (as in DMS v4).
+  // The camera is released right after the snapshots, so monitoring can use it.
+  var faceStream = null;
+  function faceText(t) { document.querySelectorAll('.face-msg').forEach(function (m) { m.textContent = t; }); }
+  function faceStop() {
+    if (faceStream) { faceStream.getTracks().forEach(function (t) { t.stop(); }); faceStream = null; }
+    document.querySelectorAll('.face-box video').forEach(function (v) { v.srcObject = null; });
+  }
+  async function faceOpen(id) {
+    var v = document.getElementById(id);
+    if (!v) throw new Error('no video');
+    if (!faceStream) faceStream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+    v.srcObject = faceStream;
+    await v.play();
+    return v;
+  }
+  var CAM_ERR = 'The camera could not start. Allow camera access, and stop monitoring if it is using the camera.';
+  $(document).on('click', '.face-on', function () {
+    faceOpen(this.dataset.video).then(function () { faceText('Camera on - centre your face'); })
+      .catch(function () { faceText('Camera off'); Shiny.setInputValue('face_cap_error', CAM_ERR, { priority: 'event' }); });
+  });
+  $(document).on('hidden.bs.modal', faceStop);
+  Shiny.addCustomMessageHandler('face_msg', function (m) { faceText(m.text); });
+  Shiny.addCustomMessageHandler('face_capture', async function (m) {
+    var steps = [].concat(m.steps || []);
+    function cap(t) { return t.charAt(0).toUpperCase() + t.slice(1); }
+    // LOCAL FIX: show both steps for m.read_s seconds (countdown) BEFORE the camera records,
+    // so the driver can read them first.
+    var el = document.getElementById(m.video);
+    if (el && m.read_s > 0) {
+      var cue = document.createElement('div');
+      cue.className = 'face-cue';
+      el.parentNode.appendChild(cue);
+      faceText('Get ready...');
+      for (var s = Math.round(m.read_s); s > 0; s--) {
+        cue.innerHTML = '';
+        var h = document.createElement('div'); h.className = 'face-cue-title'; h.textContent = 'Get ready';
+        var ol = document.createElement('ol');
+        steps.forEach(function (t) { var li = document.createElement('li'); li.textContent = cap(t); ol.appendChild(li); });
+        var b = document.createElement('div'); b.textContent = 'Blink at least once.';
+        var n0 = document.createElement('div'); n0.className = 'face-cue-count';
+        n0.textContent = 'Recording starts in ' + s + ' s';
+        cue.append(h, ol, b, n0);
+        await new Promise(function (r) { setTimeout(r, 1000); });
+      }
+      cue.remove();
+    }
+    var v;
+    try { v = await faceOpen(m.video); } catch (e) {
+      Shiny.setInputValue('face_cap_error', CAM_ERR, { priority: 'event' });
+      return;
+    }
+    var box = v.parentNode;
+    box.classList.add('capturing');
+    // LOCAL FIX: two movements in order; step 1 shows for the first half, step 2 for the second
+    function say(k) {
+      var t = steps[k] || 'keep looking at the camera';
+      faceText('Step ' + (k + 1) + ' of ' + Math.max(steps.length, 1) + ': ' + t.charAt(0).toUpperCase() +
+               t.slice(1) + '. Blink at least once.');
+    }
+    say(0);
+    await new Promise(function (r) { setTimeout(r, 600); });   // let the camera settle
+    var c = document.createElement('canvas');
+    c.width = v.videoWidth || 640; c.height = v.videoHeight || 480;   // full size: far faces stay sharp
+    var frames = [], n = Math.round(m.seconds * 10), t0 = performance.now();
+    for (var i = 0; i < n; i++) {
+      if (steps.length > 1 && i === Math.round(n / 2)) say(1);
+      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+      frames.push(c.toDataURL('image/jpeg', 0.75));
+      // keep to the clock (one shot per 0.1 s), so saving a shot does not make the capture longer
+      var wait = t0 + (i + 1) * 100 - performance.now();
+      await new Promise(function (r) { setTimeout(r, Math.max(0, wait)); });
+    }
+    faceStop();
+    box.classList.remove('capturing');
+    faceText('Face captured - checking...');
+    Shiny.setInputValue('face_cap', { purpose: m.purpose, frames: frames, nonce: Math.random() }, { priority: 'event' });
+  });
   // LOCAL FIX: full screen for the live video (button or double-click; Esc leaves)
   function fsElement() { return document.fullscreenElement || document.webkitFullscreenElement; }
   function toggleFs() {
@@ -342,10 +420,32 @@ CSS <- "
 .frame-box:fullscreen .live-bar .st{font-size:2.2rem}
 .frame-box:fullscreen .live-bar .dt{font-size:1.5rem}
 .frame-box:fullscreen .live-bar .ft{font-size:1.1rem}
+.face-box{position:relative;width:100%;aspect-ratio:4/3;background:#111;border-radius:8px;overflow:hidden}
+.face-box video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.face-box.capturing{outline:3px solid #0dcaf0}
+.face-cue{position:absolute;inset:0;z-index:1;display:flex;flex-direction:column;justify-content:center;
+          padding:1rem 1.25rem;background:rgba(0,0,0,.82);color:#fff;font-size:1rem;line-height:1.4}
+.face-cue ol{margin:.4rem 0 .4rem 1.1rem;padding:0;font-size:1.1rem;font-weight:600}
+.face-cue-title{font-size:1.15rem;font-weight:700;color:#0dcaf0}
+.face-cue-count{margin-top:.6rem;color:#ffc107;font-weight:600}
+.face-msg{position:absolute;left:0;right:0;bottom:0;padding:.35rem .6rem;background:rgba(0,0,0,.6);
+          color:#eee;font-size:.85rem;text-align:center}
 .frame-box:fullscreen{width:100vw;height:100vh;aspect-ratio:auto;border-radius:0;background:#000}
 .frame-box:-webkit-full-screen{width:100vw;height:100vh;aspect-ratio:auto;border-radius:0;background:#000}
 "
 DARK <- bs_theme(version = 5, bootswatch = "darkly")
+
+# LOCAL FIX: face capture box (browser camera preview) for login / create account / update face
+FACE_CAPTURE_S <- if (is.null(cfg$identity$capture_s)) 3 else cfg$identity$capture_s
+FACE_READ_S <- if (is.null(cfg$identity$read_s)) 5 else cfg$identity$read_s   # LOCAL FIX: read the steps first
+face_box <- function(id) div(class = "mt-2 mb-3",
+  div(class = "face-box",
+      tags$video(id = id, muted = NA, playsinline = NA, autoplay = NA),
+      div(class = "face-msg", "Camera off")),
+  tags$button(type = "button", class = "btn btn-secondary btn-sm face-on mt-2",
+              `data-video` = id, "Turn on camera"),
+  p(class = "text-muted small mt-1 mb-0",
+    "One person in view, face centred, good light. You will be asked to blink and do two head movements."))
 
 # --------------------------------------------------------------------- UI ----
 monitor_ui <- page_sidebar(
@@ -365,18 +465,18 @@ monitor_ui <- page_sidebar(
       actionButton("start", "Start monitoring", class = "btn-success"),
       actionButton("stop",  "Stop",             class = "btn-danger")),
     checkboxInput("sound", "Alarm sound", value = BEEP_DEFAULT),
-    actionButton("test_sound", "Test alarm", class = "btn-outline-light btn-sm"),
+    actionButton("test_sound", "Test alarm", class = "btn-secondary btn-sm"),
     hr(),
     tags$small(textOutput("loc_status")),
     tags$details(
       tags$summary(class = "small", "Set location manually"),
       numericInput("man_lat", "Latitude",  value = NA, step = 0.0001),
       numericInput("man_lon", "Longitude", value = NA, step = 0.0001),
-      actionButton("set_loc", "Use this location", class = "btn-outline-light btn-sm")),
+      actionButton("set_loc", "Use this location", class = "btn-secondary btn-sm")),
     hr(),
-    actionButton("enroll_face", "Enroll / update Face ID", class = "btn-outline-info btn-sm"),
+    actionButton("enroll_face", "Update Face ID", class = "btn-info btn-sm"),
     actionButton("open_dashboard", "Open analytics dashboard", class = "btn-info btn-sm"),
-    actionButton("logout", "Log out", class = "btn-outline-light btn-sm"),
+    actionButton("logout", "Log out", class = "btn-secondary btn-sm"),
     hr(),
     uiOutput("session_info"),
     helpText("Educational prototype - not a vehicle safety system.")
@@ -420,8 +520,8 @@ dashboard_ui <- page_sidebar(
     uiOutput("driver_card"),
     div(class = "d-grid gap-2",
       actionButton("dashboard_back", "Back to monitoring", class = "btn-info"),
-      actionButton("refresh_dashboard", "Refresh data", class = "btn-outline-light"),
-      actionButton("logout", "Log out", class = "btn-outline-light btn-sm")),
+      actionButton("refresh_dashboard", "Refresh data", class = "btn-secondary"),
+      actionButton("logout", "Log out", class = "btn-secondary btn-sm")),
     hr(),
     helpText("All numbers come from the database and only include your own sessions.")
   ),
@@ -439,9 +539,9 @@ dashboard_ui <- page_sidebar(
     nav_panel("Session viewer",
       card(
         div(class = "d-flex flex-wrap gap-2 align-items-end",
-          actionButton("dash_prev", "Previous", class = "btn-outline-light mb-3"),
+          actionButton("dash_prev", "Previous", class = "btn-secondary mb-3"),
           div(style = "min-width:300px;flex:1", uiOutput("session_picker")),
-          actionButton("dash_next", "Next", class = "btn-outline-light mb-3")),
+          actionButton("dash_next", "Next", class = "btn-secondary mb-3")),
         uiOutput("sv_heading")),
       layout_columns(
         fill = FALSE,
@@ -493,7 +593,7 @@ dashboard_ui <- page_sidebar(
           p("1. Select the session in the Session viewer. 2. Download the label template, correct the",
             tags$code("label"), "column to what really happened (Normal, Drowsy, Distracted, Phone, Drinking, Eating).",
             "3. Upload it here."),
-          downloadButton("labels_template", "Download label template", class = "btn-outline-light btn-sm"),
+          downloadButton("labels_template", "Download label template", class = "btn-secondary btn-sm"),
           fileInput("labels_file", "Upload labeled CSV (second,label)", accept = ".csv")),
         card(card_header("Result"), uiOutput("eval_summary"),
              DTOutput("eval_cls"))
@@ -539,26 +639,39 @@ server <- function(input, output, session) {
       div(class = "container", style = "max-width:520px;margin:6vh auto",
         card(class = "p-4",
           card_header("Safe Driving System"),
-          navset_tab(
+          navset_tab(id = "auth_tabs",
             nav_panel("Log in",
               div(class = "pt-3",
                 textInput("login_id", "Email"),
                 passwordInput("login_pw", "Password"),
-                div(class = "d-flex gap-2",
-                  actionButton("login", "Log in", class = "btn-primary"),
-                  actionButton("face_login", "Face ID login", class = "btn-outline-info")),
+                face_box("face_v_login"),     # LOCAL FIX: login = email + password + face
+                actionButton("login", "Log in", class = "btn-primary"),
                 p(class = "text-muted small mt-3",
-                  "Face ID signs you in as the driver whose face is enrolled on an account. ",
-                  "Enroll your face after your first login."))),
+                  "Login checks your password and your face. An account made before faces were ",
+                  "required saves your face at this login."))),
             nav_panel("Create account",
               div(class = "pt-3",
                 textInput("reg_name", "Full name"),
                 textInput("reg_email", "Email"),
                 passwordInput("reg_pw", "Password (at least 8 characters)"),
                 passwordInput("reg_pw2", "Confirm password"),
+                face_box("face_v_reg"),       # LOCAL FIX: a face is required for every account
                 actionButton("signup", "Create account", class = "btn-success"),
                 p(class = "text-muted small mt-3",
-                  "Every account gets a permanent driver ID. Enroll Face ID after signing in to link your face to it.")))),
+                  "Every account gets a permanent driver ID linked to your face. ",
+                  "One face can have only one account."))),
+            # LOCAL FIX: forgotten password, verified by the face saved on the account
+            nav_panel("Forgot password",
+              div(class = "pt-3",
+                textInput("reset_email", "Account email"),
+                passwordInput("reset_pw", "New password (at least 8 characters)"),
+                passwordInput("reset_pw2", "Confirm new password"),
+                face_box("face_v_reset"),
+                actionButton("reset_go", "Reset password", class = "btn-warning"),
+                p(class = "text-muted small mt-3",
+                  "Your face is the proof: it must match the face saved on this account. ",
+                  "An account without a saved face cannot be reset here; whoever runs the app can use ",
+                  tags$code("scripts/reset_password.py"), ".")))),
           p(class = "text-muted small mt-3 mb-0",
             "Accounts and all monitoring records are stored in data/dms.sqlite3.")))
     )
@@ -574,37 +687,100 @@ server <- function(input, output, session) {
       return(showNotification("The password needs at least 8 characters.", type = "warning"))
     if (!identical(pw, input$reg_pw2))
       return(showNotification("The two password entries do not match.", type = "warning"))
-    res <- tryCatch(api_request("/api/auth/register", "POST",
-                                list(email = em, name = nm, password = pw)), error = function(e) NULL)
-    if (is.null(res)) return(no_api())
-    if (res$status != 201)
-      return(showNotification(paste("Account could not be created:", api_error_message(res)),
-                              type = "error", duration = NULL))
-    sign_in(res)
-    showNotification("Account created. Open Enroll Face ID in the sidebar to link your face.", type = "message")
+    start_capture("register", "face_v_reg", em)   # LOCAL FIX: the account is created once the face arrives
   })
   observeEvent(input$login, {
     id <- trimws(if (is.null(input$login_id)) "" else input$login_id)
     pw <- if (is.null(input$login_pw)) "" else input$login_pw
-    res <- tryCatch(api_request("/api/auth/login", "POST", list(identifier = id, password = pw)),
-                    error = function(e) NULL)
-    if (is.null(res)) return(no_api())
-    if (res$status != 200)
-      return(showNotification(paste("Login failed:", api_error_message(res)), type = "error"))
-    sign_in(res)
-    showNotification(paste("Signed in as", res$data$user$name), type = "message")
+    if (!nzchar(id) || !nzchar(pw))
+      return(showNotification("Enter your email and password.", type = "warning"))
+    start_capture("login", "face_v_login", id)
   })
-  observeEvent(input$face_login, {
-    showNotification("Look at the camera and blink once - Face ID is scanning (up to 15 seconds)...",
-                     type = "message", duration = 8)
-    res <- tryCatch(api_request("/api/auth/face-login", "POST", list(), timeout = 600),
-                    error = function(e) NULL)
-    if (is.null(res)) return(no_api())
-    if (res$status != 200)
-      return(showNotification(paste("Face login failed:", api_error_message(res)),
-                              type = "error", duration = NULL))
-    sign_in(res)
-    showNotification(paste("Welcome,", res$data$user$name), type = "message")
+  observeEvent(input$reset_go, {               # LOCAL FIX: forgot password
+    em <- trimws(if (is.null(input$reset_email)) "" else input$reset_email)
+    pw <- if (is.null(input$reset_pw)) "" else input$reset_pw
+    if (!nzchar(em)) return(showNotification("Enter the account email.", type = "warning"))
+    if (nchar(pw) < 8)
+      return(showNotification("The new password needs at least 8 characters.", type = "warning"))
+    if (!identical(pw, input$reset_pw2))
+      return(showNotification("The two password entries do not match.", type = "warning"))
+    start_capture("reset", "face_v_reset", em)
+  })
+
+  # LOCAL FIX: face snapshots come from the browser (see JS 'face_capture'), then go to the API
+  face_pending <- reactiveVal(NULL)
+  face_challenge <- reactiveVal(NULL)   # LOCAL FIX: random head movement from the backend
+  start_capture <- function(purpose, video, email) {
+    # LOCAL FIX: the face check belongs to this email and costs one try for it (see backend)
+    ch <- tryCatch(api_request("/api/auth/challenge", "POST", list(email = email)), error = function(e) NULL)
+    if (is.null(ch)) return(no_api())
+    if (ch$status != 200)
+      return(showNotification(api_error_message(ch), type = "error", duration = NULL))
+    face_pending(purpose)
+    face_challenge(ch$data$challenge_id)
+    session$sendCustomMessage("face_capture", list(purpose = purpose, video = video, seconds = FACE_CAPTURE_S,
+                                                   read_s = FACE_READ_S,
+                                                   steps = as.list(ch$data$texts)))
+  }
+  observeEvent(input$face_cap_error, {
+    face_pending(NULL)
+    showNotification(input$face_cap_error, type = "error", duration = NULL)
+  })
+  observeEvent(input$face_cap, {
+    cap <- input$face_cap
+    if (!identical(cap$purpose, face_pending())) return()   # an old capture: ignore
+    face_pending(NULL)
+    frames <- as.character(unlist(cap$frames))
+    cid <- face_challenge()
+    on.exit(session$sendCustomMessage("face_msg", list(text = "Camera off")))
+    if (identical(cap$purpose, "register")) {
+      body <- list(email = trimws(input$reg_email), name = trimws(input$reg_name),
+                   password = input$reg_pw, frames = frames, challenge_id = cid)
+      res <- tryCatch(api_request("/api/auth/register", "POST", body, timeout = 120), error = function(e) NULL)
+      if (is.null(res)) return(no_api())
+      if (res$status != 201)
+        return(showNotification(paste("Account could not be created:", api_error_message(res)),
+                                type = "error", duration = NULL))
+      sign_in(res)
+      showNotification("Account created. Your face is linked to your driver ID.", type = "message")
+    } else if (identical(cap$purpose, "login")) {
+      body <- list(identifier = trimws(input$login_id), password = input$login_pw, frames = frames,
+                   challenge_id = cid)
+      res <- tryCatch(api_request("/api/auth/login", "POST", body, timeout = 120), error = function(e) NULL)
+      if (is.null(res)) return(no_api())
+      if (res$status != 200)
+        return(showNotification(paste("Login failed:", api_error_message(res)), type = "error", duration = NULL))
+      sign_in(res)
+      showNotification(paste("Signed in as", res$data$user$name), type = "message")
+      if (isTRUE(res$data$face_added))
+        showNotification("Your face is now saved to this account; it is checked at every login.",
+                         type = "message", duration = 8)
+    } else if (identical(cap$purpose, "reset")) {
+      em <- trimws(input$reset_email)
+      body <- list(email = em, new_password = input$reset_pw, frames = frames, challenge_id = cid)
+      res <- tryCatch(api_request("/api/auth/reset-password", "POST", body, timeout = 120),
+                      error = function(e) NULL)
+      if (is.null(res)) return(no_api())
+      if (res$status != 200)
+        return(showNotification(paste("Password not changed:", api_error_message(res)),
+                                type = "error", duration = NULL))
+      updateTextInput(session, "reset_pw", value = "")
+      updateTextInput(session, "reset_pw2", value = "")
+      updateTextInput(session, "login_id", value = em)
+      nav_select("auth_tabs", "Log in")
+      showNotification("Password changed. Log in with the new password and your face.",
+                       type = "message", duration = 8)
+    } else if (identical(cap$purpose, "update")) {
+      res <- tryCatch(api_request("/api/auth/face-enroll", "POST", list(frames = frames, challenge_id = cid),
+                                  token = access_token(), timeout = 120), error = function(e) NULL)
+      if (is.null(res)) return(no_api())
+      if (res$status != 200)
+        return(showNotification(paste("Face update failed:", api_error_message(res)),
+                                type = "error", duration = NULL))
+      removeModal()
+      refresh_account()
+      showNotification("Face ID updated.", type = "message")
+    }
   })
 
   refresh_account <- function() {
@@ -744,18 +920,14 @@ server <- function(input, output, session) {
   observeEvent(input$test_sound, session$sendCustomMessage("beep", list(go = TRUE)))
   observeEvent(input$enroll_face, {
     req(account())
-    if (running_v()) return(showNotification("Stop monitoring before enrolling Face ID.", type = "warning"))
-    showNotification("Look at the camera - enrolling (up to 15 seconds)...", type = "message", duration = 8)
-    res <- tryCatch(api_request("/api/auth/face-enroll", "POST", list(),
-                                token = access_token(), timeout = 600), error = function(e) NULL)
-    if (is.null(res)) no_api()
-    else if (res$status != 200)
-      showNotification(paste("Face enrollment failed:", api_error_message(res)), type = "error", duration = NULL)
-    else {
-      refresh_account()
-      showNotification("Face ID enrolled. Your face is now linked to your driver ID.", type = "message")
-    }
+    if (running_v()) return(showNotification("Stop monitoring before updating Face ID (it uses the camera).",
+                                             type = "warning"))
+    # LOCAL FIX: same browser capture as login, in a small window
+    showModal(modalDialog(title = "Update Face ID", face_box("face_v_upd"), easyClose = TRUE,
+      footer = tagList(modalButton("Cancel"),
+                       actionButton("update_face_go", "Capture my face", class = "btn-primary"))))
   })
+  observeEvent(input$update_face_go, start_capture("update", "face_v_upd", account()$email))
   observeEvent(input$logout, {
     tok <- access_token()
     if (!is.null(tok))   # logging out on purpose also ends this driver's running session

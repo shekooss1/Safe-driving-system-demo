@@ -52,6 +52,11 @@ imgsz = 320                # LOCAL SPEED FIX: YOLO input size (default 640); sma
 [identity]
 similarity_threshold = 0.40  # LOCAL FIX: now actually used by dms/faceid.py (OpenCV suggests 0.363)
 require_blink = true         # LOCAL FIX: Face ID login needs one blink, so a photo cannot sign in
+capture_s = 8.0              # LOCAL FIX: seconds of face snapshots (10 per second): blinks + the two head movements asked
+read_s = 5.0                 # LOCAL FIX: the two steps are shown this long (countdown) before recording starts
+reset_threshold = 0.45       # LOCAL FIX: "Forgot password" needs a closer face match than login (no password there)
+face_samples = 5             # LOCAL FIX: face samples kept per account (other distances / light)
+sample_new_below = 0.65      # LOCAL FIX: a good login (password + face) below this similarity adds its sample
 
 [alerts]
 eyes_closed_s = 1.5

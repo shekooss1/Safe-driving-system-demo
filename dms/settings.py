@@ -64,6 +64,11 @@ class ObjectSettings:
 class IdentitySettings:
     similarity_threshold: float
     require_blink: bool
+    capture_s: float = 3.0   # LOCAL FIX: browser face capture length at login / create account
+    read_s: float = 5.0      # LOCAL FIX: seconds the steps are shown before recording starts
+    reset_threshold: float = 0.45   # LOCAL FIX: stricter face match for "Forgot password" (face is the only proof)
+    face_samples: int = 5           # LOCAL FIX: face samples kept per account
+    sample_new_below: float = 0.65  # LOCAL FIX: a good login below this similarity adds a new sample
 
 
 @dataclass(frozen=True)
