@@ -59,9 +59,9 @@ class _BlinkCheck:
         if len(self.ears) < 5:
             return
         open_ear = float(np.percentile(self.ears, 90))      # eyes are open most of the time
-        if ear < 0.7 * open_ear:
+        if ear < 0.8 * open_ear:          # relaxed: a normal blink is enough
             self.was_closed = True
-        elif self.was_closed and ear > 0.85 * open_ear:
+        elif self.was_closed and ear > 0.9 * open_ear:
             self.done = True
 
 
@@ -148,13 +148,17 @@ def _embed_one(detector, recognizer, frame):
 # LOCAL FIX: random head-movement challenge, so photos or one prepared video cannot pass.
 # The backend picks TWO different movements in a random order (4 x 3 = 12 combinations) just
 # before the capture. Only those two may be done, in that order. pitch > 0 means looking down.
-CHALLENGES = {"side": "turn your head to the side and back",
-              "up": "look up and back",
-              "down": "look down and back",
-              "tilt": "tilt your head toward a shoulder and back"}
-MOVE_DEG = 12.0        # each asked movement must reach this, from the start pose
-FRONTAL_DEG = 10.0     # only frames this close to the start pose give face samples
-MIN_FACE_PX = 70       # faces narrower than this are too far for a good sample
+# LOCAL FIX (relaxed): the movements are described more clearly, may be done in any order, and
+# an extra movement is no longer a failure. The two asked movements must still be seen.
+CHALLENGES = {"side": "slowly turn your head to the left or right, then look at the camera again",
+              "up": "slowly look up at the ceiling, then look at the camera again",
+              "down": "slowly look down, then look at the camera again",
+              "tilt": "slowly tilt your head toward one shoulder, then look at the camera again"}
+MOVE_DEG = 8.0         # each asked movement must reach this, from the start pose (was 12)
+FRONTAL_DEG = 15.0     # only frames this close to the start pose give face samples (was 10)
+MIN_FACE_PX = 50       # faces narrower than this are too far for a good sample (was 70)
+MAX_MISSING = 0.30     # share of frames where the face may be lost (was 0.10)
+MAX_TWO_FACES = 0.25   # share of frames where a second face may be seen (was: any frame)
 
 
 def _movements(poses, start):
@@ -164,24 +168,16 @@ def _movements(poses, start):
 
 
 def check_challenge(poses, steps):
-    """Raise FaceCheckFailed unless the movements `steps` were done, in that order, and no other.
+    """Raise FaceCheckFailed unless every movement in `steps` was done (any order, extras allowed).
     poses: (yaw, pitch, roll) per frame in time order."""
     start = tuple(float(np.median([q[k] for q in poses[:8]])) for k in range(3))   # the first frames
     moves = _movements(poses, start)
-    first = {}
-    for i, m in enumerate(moves):
-        for kind, deg in m.items():
-            if deg >= MOVE_DEG and kind not in first:
-                first[kind] = i
-    said = " then ".join(CHALLENGES[k] for k in steps)
-    missing = [k for k in steps if k not in first]
+    reached = {kind for m in moves for kind, deg in m.items() if deg >= MOVE_DEG}
+    missing = [k for k in steps if k not in reached]
     if missing:
-        raise FaceCheckFailed(f"The head movement was not seen. Do this: {said}.")
-    extra = [k for k in first if k not in steps]
-    if extra:
-        raise FaceCheckFailed(f"A movement that was not asked was seen. Do only this: {said}.")
-    if any(first[a] >= first[b] for a, b in zip(steps, steps[1:])):
-        raise FaceCheckFailed(f"The movements were not in the order asked. Do this: {said}.")
+        todo = " and ".join(CHALLENGES[k] for k in missing)
+        raise FaceCheckFailed(f"This movement was not seen: {todo}. Move a little further and a bit slower, "
+                              "keep your face in the picture, then try again.")
     return start
 
 
@@ -213,10 +209,11 @@ def embed_frames(frames, require_blink=False, challenge=None):
         tracker.close()
     if len([s for s in shots if s[0] is not None]) < 3:
         raise FaceCheckFailed("No clear face found. Face the camera in good light, one person only, and try again.")
-    if two_faces:
+    if two_faces > MAX_TWO_FACES * len(frames):
         raise FaceCheckFailed("More than one face was in view. Only the driver should be in the picture.")
-    if missing > 0.1 * len(frames):
-        raise FaceCheckFailed("Your face left the picture during the check. Keep it in view the whole time.")
+    if missing > MAX_MISSING * len(frames):
+        raise FaceCheckFailed("Your face left the picture too often. Keep your face in the picture, "
+                              "even when you turn it.")
     if np.median([s[2] for s in shots]) < MIN_FACE_PX:
         raise FaceCheckFailed("You are too far from the camera. Move closer and try again.")
     good = [(e, q) for e, q, _ in shots if all(np.isfinite(q))]
@@ -228,12 +225,13 @@ def embed_frames(frames, require_blink=False, challenge=None):
     else:
         start = tuple(float(np.median([q[k] for q in poses[:8]])) for k in range(3))
     if require_blink and not blink.done:
-        raise FaceCheckFailed("No blink seen. Blink at least once while it captures "
+        raise FaceCheckFailed("No blink seen. Blink slowly and clearly 2 or 3 times while it records "
                               "(this stops a photo from being used).")
     samples = [e for e, q in good if e is not None
                and max(abs(q[0] - start[0]), abs(q[1] - start[1]), abs(q[2] - start[2])) <= FRONTAL_DEG]
     if len(samples) < 3:
-        raise FaceCheckFailed("Not enough frames facing the camera. Start and end facing the camera.")
+        raise FaceCheckFailed("Not enough frames facing the camera. Start by looking straight at the camera, "
+                              "and look at it again after each movement.")
     average = np.mean(samples, axis=0)
     return average / max(float(np.linalg.norm(average)), 1e-12)
 

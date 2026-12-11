@@ -1,10 +1,10 @@
 """Load config/settings.toml into typed, read-only settings.
 
-No defaults here on purpose: every number lives in the TOML file.
-A missing or misspelled key fails loudly at start-up.
+Keys that have a default in the dataclass may be left out of the TOML file.
+Keys without a default are required, and unknown keys (typos) fail loudly at start-up.
 """
 import tomllib
-from dataclasses import dataclass, fields
+from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +64,7 @@ class ObjectSettings:
 class IdentitySettings:
     similarity_threshold: float
     require_blink: bool
+    head_moves: int = 0      # LOCAL FIX: random head movements asked at face check (0 = just look at the camera)
     capture_s: float = 3.0   # LOCAL FIX: browser face capture length at login / create account
     read_s: float = 5.0      # LOCAL FIX: seconds the steps are shown before recording starts
     reset_threshold: float = 0.45   # LOCAL FIX: stricter face match for "Forgot password" (face is the only proof)
@@ -126,11 +127,12 @@ def load(path: str | Path = DEFAULT_PATH) -> Settings:
         raise ValueError(f"Unknown settings section(s): {sorted(unknown)}")
     parts = {}
     for name, cls in _SECTIONS.items():
-        want = {f.name for f in fields(cls)}
+        allowed = {f.name for f in fields(cls)}
+        required = {f.name for f in fields(cls) if f.default is MISSING}
         got = raw.get(name, {})
-        if got.keys() != want:
+        if not required <= got.keys() or not got.keys() <= allowed:
             raise ValueError(
-                f"[{name}] missing {sorted(want - got.keys())}, unknown {sorted(got.keys() - want)}")
+                f"[{name}] missing {sorted(required - got.keys())}, unknown {sorted(got.keys() - allowed)}")
         parts[name] = cls(**got)
     return Settings(**parts)
 

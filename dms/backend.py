@@ -9,11 +9,15 @@ import json
 import os
 import re
 import secrets
+import smtplib
+import ssl
 import subprocess
 import sys
 import threading
 import time
+import tomllib
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -23,7 +27,7 @@ from pydantic import BaseModel, Field
 from . import settings, storage
 
 app = FastAPI(title="Safe Driving System API", version="3.0.0")
-API_VERSION = 3
+API_VERSION = 4   # LOCAL FIX: 4 = password reset needs email verification
 bearer = HTTPBearer(auto_error=False)
 TOKEN_HOURS = 12
 PBKDF2_ROUNDS = 600_000
@@ -31,7 +35,7 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 # LOCAL FIX: face required for accounts, as in DMS v4. The browser sends JPEG snapshots (base64).
-MAX_FRAMES, MAX_FRAME_BYTES = 100, 600_000   # 8 s at 10 per second
+MAX_FRAMES, MAX_FRAME_BYTES = 250, 600_000   # LOCAL FIX: up to 25 s at 10 per second (was 100 = 10 s)
 
 
 class Register(BaseModel):
@@ -54,8 +58,18 @@ class FaceIn(BaseModel):
     challenge_id: str = Field(min_length=8, max_length=64)   # LOCAL FIX: from /api/auth/challenge
 
 
+class ResetCodeIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class ResetVerifyIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    code: str = Field(min_length=4, max_length=12)
+
+
 class ResetIn(BaseModel):
     email: str = Field(min_length=3, max_length=254)
+    ticket: str = Field(min_length=8, max_length=64)         # LOCAL FIX: from /api/auth/reset-verify
     new_password: str = Field(min_length=8, max_length=256)
     frames: list[str] = Field(min_length=3, max_length=MAX_FRAMES)
     challenge_id: str = Field(min_length=8, max_length=64)   # LOCAL FIX: from /api/auth/challenge
@@ -252,7 +266,8 @@ def face_challenge(body: ChallengeIn):
     email = body.email.strip().lower()
     _check_lock(email)
     _fail(email)                                  # a try is spent now; success clears it
-    steps = secrets.SystemRandom().sample(sorted(CHALLENGES), 2)
+    n = max(0, min(len(CHALLENGES), settings.load().identity.head_moves))   # 0 = just look at the camera
+    steps = secrets.SystemRandom().sample(sorted(CHALLENGES), n)
     challenge_id = secrets.token_urlsafe(16)
     _challenges[challenge_id] = (steps, email, time.time() + CHALLENGE_S)
     return {"challenge_id": challenge_id, "steps": steps, "texts": [CHALLENGES[k] for k in steps]}
@@ -315,11 +330,170 @@ def login(body: Login):
     return _login_result(row["id"])
 
 
+# ------------------------------------------------- email verification (reset) ----
+# LOCAL FIX: "Forgot password" first proves the email: a 6-digit code is mailed, the driver types
+# it in, and only then may the new password + face check be sent. Everything is kept in memory
+# (restarting the app clears pending codes). SMTP is set in config/email.toml (see that file);
+# debug = true there prints the code in data/logs/backend.out instead of mailing it.
+RESET_CODE_S, RESET_CODE_TRIES, RESET_RESEND_S, RESET_TICKET_S = 600, 5, 60, 900
+_reset_codes = {}     # email -> {"hash": sha256 or None (unknown email), "expires", "tries", "sent"}
+_reset_tickets = {}   # ticket -> (email, expires)
+
+
+EMAIL_CONFIG = settings.ROOT / "config" / "email.toml"
+
+
+def _email_file():
+    """config/email.toml is read on every request, so edits work without restarting the app."""
+    try:
+        return tomllib.loads(EMAIL_CONFIG.read_text(encoding="utf-8"))
+    except OSError:
+        return {}
+    except ValueError as exc:                     # typo in the file: say so instead of "not set up"
+        print(f"[DMS] config/email.toml is not valid TOML: {exc}", flush=True)
+        return {}
+
+
+def _smtp_config():
+    """Settings from config/email.toml; environment variables DMS_SMTP_* are the fallback."""
+    f = _email_file()
+    get = lambda key, env, default="": str(f.get(key) or os.getenv(env, "") or default).strip()
+    host = get("host", "DMS_SMTP_HOST")
+    if not host:
+        return None
+    user = get("user", "DMS_SMTP_USER")
+    return {"host": host, "port": int(get("port", "DMS_SMTP_PORT", "587")), "user": user,
+            # Gmail shows app passwords as "abcd efgh ijkl mnop": the spaces are not part of it
+            "password": str(f.get("password") or os.getenv("DMS_SMTP_PASSWORD", "")).replace(" ", ""),
+            "sender": get("sender", "DMS_SMTP_FROM") or user}
+
+
+def _email_debug():
+    return bool(_email_file().get("debug")) or os.getenv("DMS_EMAIL_DEBUG", "").strip() == "1"
+
+
+def _email_problem():
+    """None if the reset email can be sent (or debug is on), else a message for the GUI."""
+    if _email_debug():
+        return None
+    cfg = _smtp_config()
+    if cfg is None:
+        return ("Email sending is not set up. Fill in config/email.toml (host, port, user, password), "
+                "or set debug = true there to print the code in data/logs/backend.out for testing.")
+    placeholder = (cfg["user"].lower().startswith("yourname@") or "your-16-char" in cfg["password"]
+                   or cfg["password"] == "")
+    if cfg["user"] and placeholder:
+        return ("config/email.toml still has the example user/password. Put the real SMTP account and "
+                "app password there (or set debug = true for testing).")
+    return None
+
+
+def _code_hash(email, code):
+    return hashlib.sha256(f"{email}:{code}".encode("utf-8")).hexdigest()
+
+
+def _deliver_code(email, code):
+    """Print the code (debug) or mail it. Raises RuntimeError with the real reason if mailing fails."""
+    cfg = _smtp_config()
+    if _email_debug() or cfg is None:             # debug = true must win even when host is filled in
+        print(f"[DMS] DEBUG password reset code for {email}: {code}", flush=True)
+        return
+    msg = EmailMessage()
+    msg["Subject"] = "Safe Driving System: your password reset code"
+    msg["From"] = cfg["sender"]
+    msg["To"] = email
+    msg.set_content(f"Your verification code is {code}\n\n"
+                    f"It is valid for {RESET_CODE_S // 60} minutes. If you did not ask to reset "
+                    "your password, ignore this email: your password was not changed.")
+    try:
+        if cfg["port"] == 465:
+            server = smtplib.SMTP_SSL(cfg["host"], cfg["port"], timeout=20, context=ssl.create_default_context())
+        else:
+            server = smtplib.SMTP(cfg["host"], cfg["port"], timeout=20)
+            server.ehlo()
+            server.starttls(context=ssl.create_default_context())
+            server.ehlo()
+        with server:
+            if cfg["user"]:
+                server.login(cfg["user"], cfg["password"])
+            server.send_message(msg)
+    except Exception as exc:
+        print(f"[DMS] Could not send the reset email: {exc!r}", flush=True)
+        raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+    print(f"[DMS] Reset code emailed to {email}", flush=True)
+
+
+@app.post("/api/auth/reset-code")
+def reset_code(body: ResetCodeIn):
+    """Mail a 6-digit code. The reply is the same whether or not the email has an account."""
+    problem = _email_problem()
+    if problem:
+        raise HTTPException(status_code=503, detail=problem)
+    email = body.email.strip().lower()
+    now = time.time()
+    for k in [k for k, v in _reset_codes.items() if v["expires"] < now]:
+        _reset_codes.pop(k, None)
+    old = _reset_codes.get(email)
+    if old and now - old["sent"] < RESET_RESEND_S:
+        wait = max(1, round(RESET_RESEND_S - (now - old["sent"])))
+        raise HTTPException(status_code=429, detail=f"Wait {wait} seconds before asking for another code.")
+    with storage.connect() as db:
+        row = db.execute("SELECT id FROM users WHERE lower(email)=? OR username=?", (email, email)).fetchone()
+    code = f"{secrets.randbelow(10 ** 6):06d}"
+    _reset_codes[email] = {"hash": _code_hash(email, code) if row else None,
+                           "expires": now + RESET_CODE_S, "tries": 0, "sent": now}
+    if row is None:
+        print(f"[DMS] Reset code asked for {email}: NO ACCOUNT with this email, nothing sent. "
+              "(Use the exact email you registered with.)", flush=True)
+    if row:
+        try:
+            _deliver_code(email, code)
+        except RuntimeError as exc:
+            _reset_codes.pop(email, None)         # no mail went out: let the user retry at once
+            raise HTTPException(status_code=502, detail=(
+                f"The email could not be sent ({exc}). Check host/port/user/password in config/email.toml; "
+                "Gmail needs an App password, not the normal password.")) from exc
+    return {"status": "ok", "message": "If this email has an account, a 6-digit code was sent.",
+            "debug": _email_debug()}
+
+
+@app.post("/api/auth/reset-verify")
+def reset_verify(body: ResetVerifyIn):
+    """Check the mailed code (5 tries). Returns a one-use ticket for /api/auth/reset-password."""
+    email = body.email.strip().lower()
+    now = time.time()
+    wrong = HTTPException(status_code=401, detail="That code is wrong or expired. Ask for a new code.")
+    entry = _reset_codes.get(email)
+    if entry is None or entry["expires"] < now:
+        raise wrong
+    entry["tries"] += 1
+    if entry["tries"] > RESET_CODE_TRIES:
+        _reset_codes.pop(email, None)
+        raise HTTPException(status_code=429, detail="Too many wrong codes. Ask for a new code.")
+    if entry["hash"] is None or not hmac.compare_digest(entry["hash"], _code_hash(email, body.code.strip())):
+        raise wrong
+    _reset_codes.pop(email, None)                 # a code works once
+    ticket = secrets.token_urlsafe(24)
+    _reset_tickets[ticket] = (email, now + RESET_TICKET_S)
+    return {"ticket": ticket, "expires_in": RESET_TICKET_S}
+
+
+def _check_ticket(ticket, email):
+    now = time.time()
+    for k in [k for k, (_, exp) in _reset_tickets.items() if exp < now]:
+        _reset_tickets.pop(k, None)
+    owner, _ = _reset_tickets.get(ticket, (None, 0))
+    if owner is None or owner != email:
+        raise HTTPException(status_code=401, detail="Email verification expired. Verify your email again.")
+
+
 @app.post("/api/auth/reset-password")
 def reset_password(body: ResetIn):
-    """LOCAL FIX: forgotten password. Proof = the face saved on THIS account (with the blink check),
-    matched more strictly than at login because there is no password. Same lock as login."""
+    """LOCAL FIX: forgotten password. Proof 1 = the email (mailed code, see /api/auth/reset-verify).
+    Proof 2 = the face saved on THIS account (with the blink check), matched more strictly than
+    at login because there is no password. Same lock as login."""
     email = body.email.strip().lower()
+    _check_ticket(body.ticket, email)             # the ticket stays valid for face retries until it expires
     with storage.connect() as db:
         row = db.execute("SELECT id FROM users WHERE lower(email)=? OR username=?", (email, email)).fetchone()
     faceid, emb = _face(body.frames, body.challenge_id, email)   # read the face even for an unknown email (same timing)
@@ -332,6 +506,7 @@ def reset_password(body: ResetIn):
         db.execute("UPDATE users SET password_hash=? WHERE id=?", (_hash_password(body.new_password), row["id"]))
         db.execute("DELETE FROM api_tokens WHERE user_id=?", (row["id"],))   # sign out old sessions
     _fails.pop(email, None)
+    _reset_tickets.pop(body.ticket, None)         # one successful reset per verification
     return {"status": "password_changed"}
 
 

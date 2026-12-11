@@ -97,7 +97,7 @@ backend_info <- function() {
 }
 backend_ready <- function() {
   i <- backend_info()
-  !is.null(i) && identical(as.integer(i$api_version), 3L)
+  !is.null(i) && identical(as.integer(i$api_version), 4L)
 }
 if (!is.null(backend_info()) && !backend_ready())
   stop("An OLDER backend is still running on port ", API_PORT, ". Close it first ",
@@ -331,17 +331,17 @@ $(function () {
     // LOCAL FIX: show both steps for m.read_s seconds (countdown) BEFORE the camera records,
     // so the driver can read them first.
     var el = document.getElementById(m.video);
-    if (el && m.read_s > 0) {
+    if (el && m.read_s > 0 && steps.length) {
       var cue = document.createElement('div');
       cue.className = 'face-cue';
       el.parentNode.appendChild(cue);
       faceText('Get ready...');
       for (var s = Math.round(m.read_s); s > 0; s--) {
         cue.innerHTML = '';
-        var h = document.createElement('div'); h.className = 'face-cue-title'; h.textContent = 'Get ready';
+        var h = document.createElement('div'); h.className = 'face-cue-title'; h.textContent = 'Get ready - recording lasts ' + Math.round(m.seconds) + ' s. Do these two movements, slowly:';
         var ol = document.createElement('ol');
         steps.forEach(function (t) { var li = document.createElement('li'); li.textContent = cap(t); ol.appendChild(li); });
-        var b = document.createElement('div'); b.textContent = 'Blink at least once.';
+        var b = document.createElement('div'); b.textContent = 'Look straight at the camera first and between the movements. Blink normally, a few times.';
         var n0 = document.createElement('div'); n0.className = 'face-cue-count';
         n0.textContent = 'Recording starts in ' + s + ' s';
         cue.append(h, ol, b, n0);
@@ -357,18 +357,19 @@ $(function () {
     var box = v.parentNode;
     box.classList.add('capturing');
     // LOCAL FIX: two movements in order; step 1 shows for the first half, step 2 for the second
-    function say(k) {
-      var t = steps[k] || 'keep looking at the camera';
+    function say(k, left) {
+      if (!steps.length) { faceText('Look at the camera and hold still. (' + left + ' s left)'); return; }
+      var t = steps[k];
       faceText('Step ' + (k + 1) + ' of ' + Math.max(steps.length, 1) + ': ' + t.charAt(0).toUpperCase() +
-               t.slice(1) + '. Blink at least once.');
+               t.slice(1) + '. Blink normally. (' + left + ' s left)');
     }
-    say(0);
-    await new Promise(function (r) { setTimeout(r, 600); });   // let the camera settle
+    say(0, Math.round(m.seconds));
+    await new Promise(function (r) { setTimeout(r, 250); });   // let the camera settle
     var c = document.createElement('canvas');
     c.width = v.videoWidth || 640; c.height = v.videoHeight || 480;   // full size: far faces stay sharp
     var frames = [], n = Math.round(m.seconds * 10), t0 = performance.now();
     for (var i = 0; i < n; i++) {
-      if (steps.length > 1 && i === Math.round(n / 2)) say(1);
+      if (i % 10 === 0) say(steps.length > 1 && i >= Math.round(n / 2) ? 1 : 0, Math.ceil((n - i) / 10));
       c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
       frames.push(c.toDataURL('image/jpeg', 0.75));
       // keep to the clock (one shot per 0.1 s), so saving a shot does not make the capture longer
@@ -437,7 +438,7 @@ DARK <- bs_theme(version = 5, bootswatch = "darkly")
 
 # LOCAL FIX: face capture box (browser camera preview) for login / create account / update face
 FACE_CAPTURE_S <- if (is.null(cfg$identity$capture_s)) 3 else cfg$identity$capture_s
-FACE_READ_S <- if (is.null(cfg$identity$read_s)) 5 else cfg$identity$read_s   # LOCAL FIX: read the steps first
+FACE_READ_S <- if (is.null(cfg$identity$read_s)) 0 else cfg$identity$read_s   # LOCAL FIX: read the steps first
 face_box <- function(id) div(class = "mt-2 mb-3",
   div(class = "face-box",
       tags$video(id = id, muted = NA, playsinline = NA, autoplay = NA),
@@ -445,7 +446,7 @@ face_box <- function(id) div(class = "mt-2 mb-3",
   tags$button(type = "button", class = "btn btn-secondary btn-sm face-on mt-2",
               `data-video` = id, "Turn on camera"),
   p(class = "text-muted small mt-1 mb-0",
-    "One person in view, face centred, good light. You will be asked to blink and do two head movements."))
+    "How it works: 1) Sit about an arm's length from the camera, one person only, face centred, good light. 2) Press the button: you get a few seconds to read two head movements. 3) Then it records for about 12 seconds. Do the movements slowly, look at the camera between them, and blink normally."))
 
 # --------------------------------------------------------------------- UI ----
 monitor_ui <- page_sidebar(
@@ -663,13 +664,17 @@ server <- function(input, output, session) {
             # LOCAL FIX: forgotten password, verified by the face saved on the account
             nav_panel("Forgot password",
               div(class = "pt-3",
+                # LOCAL FIX: step 1 = verify the email with a mailed code, step 2 = new password + face
+                p(class = "fw-bold mb-1", "Step 1: verify your email"),
                 textInput("reset_email", "Account email"),
-                passwordInput("reset_pw", "New password (at least 8 characters)"),
-                passwordInput("reset_pw2", "Confirm new password"),
-                face_box("face_v_reset"),
-                actionButton("reset_go", "Reset password", class = "btn-warning"),
+                actionButton("reset_send", "Send verification code", class = "btn-secondary btn-sm"),
+                div(class = "mt-3",
+                  textInput("reset_code", "6-digit code from the email (check spam too)"),
+                  actionButton("reset_verify", "Verify code", class = "btn-secondary btn-sm")),
+                hr(),
+                uiOutput("reset_step2"),
                 p(class = "text-muted small mt-3",
-                  "Your face is the proof: it must match the face saved on this account. ",
+                  "Then your face is the second proof: it must match the face saved on this account. ",
                   "An account without a saved face cannot be reset here; whoever runs the app can use ",
                   tags$code("scripts/reset_password.py"), ".")))),
           p(class = "text-muted small mt-3 mb-0",
@@ -696,7 +701,55 @@ server <- function(input, output, session) {
       return(showNotification("Enter your email and password.", type = "warning"))
     start_capture("login", "face_v_login", id)
   })
+  # LOCAL FIX: email verification for "Forgot password"
+  reset_ticket <- reactiveVal(NULL)
+  observeEvent(input$reset_email, reset_ticket(NULL), ignoreInit = TRUE)   # another email: verify again
+  output$reset_step2 <- renderUI({
+    if (is.null(reset_ticket()))
+      return(p(class = "text-muted", "Step 2 (new password and face) opens after your email is verified."))
+    tagList(
+      p(class = "fw-bold mb-1", "Step 2: new password and face"),
+      passwordInput("reset_pw", "New password (at least 8 characters)"),
+      passwordInput("reset_pw2", "Confirm new password"),
+      face_box("face_v_reset"),
+      actionButton("reset_go", "Reset password", class = "btn-warning"))
+  })
+  observeEvent(input$reset_send, {
+    em <- trimws(if (is.null(input$reset_email)) "" else input$reset_email)
+    if (!nzchar(em)) return(showNotification("Enter the account email.", type = "warning"))
+    res <- tryCatch(api_request("/api/auth/reset-code", "POST", list(email = em), timeout = 30),
+                    error = function(e) NULL)
+    if (is.null(res)) return(no_api())
+    if (res$status != 200)
+      return(showNotification(paste("Code not sent:", api_error_message(res)), type = "error", duration = NULL))
+    if (isTRUE(res$data$debug))
+      return(showNotification(paste("DEBUG MODE is on in config/email.toml: NO email was sent.",
+                                    "The code is in data/logs/backend.out. Set debug = false to email it."),
+                              type = "warning", duration = NULL))
+    showNotification(paste("If this email has an account, a 6-digit code was sent. It is valid for 10 minutes;",
+                           "check the spam folder too. You can ask for a new one after 1 minute."),
+                     type = "message", duration = 12)
+  })
+  observeEvent(input$reset_verify, {
+    em <- trimws(if (is.null(input$reset_email)) "" else input$reset_email)
+    code <- gsub("[[:space:]]", "", if (is.null(input$reset_code)) "" else input$reset_code)
+    if (!nzchar(em) || nchar(code) < 4)
+      return(showNotification("Enter the email and the code from the email.", type = "warning"))
+    res <- tryCatch(api_request("/api/auth/reset-verify", "POST", list(email = em, code = code), timeout = 15),
+                    error = function(e) NULL)
+    if (is.null(res)) return(no_api())
+    if (res$status != 200) {
+      reset_ticket(NULL)
+      return(showNotification(paste("Not verified:", api_error_message(res)), type = "error", duration = 10))
+    }
+    reset_ticket(res$data$ticket)
+    updateTextInput(session, "reset_code", value = "")
+    showNotification("Email verified. Now choose a new password and confirm with your face.",
+                     type = "message", duration = 8)
+  })
   observeEvent(input$reset_go, {               # LOCAL FIX: forgot password
+    if (is.null(reset_ticket()))
+      return(showNotification("Verify your email first.", type = "warning"))
     em <- trimws(if (is.null(input$reset_email)) "" else input$reset_email)
     pw <- if (is.null(input$reset_pw)) "" else input$reset_pw
     if (!nzchar(em)) return(showNotification("Enter the account email.", type = "warning"))
@@ -757,15 +810,15 @@ server <- function(input, output, session) {
                          type = "message", duration = 8)
     } else if (identical(cap$purpose, "reset")) {
       em <- trimws(input$reset_email)
-      body <- list(email = em, new_password = input$reset_pw, frames = frames, challenge_id = cid)
+      body <- list(email = em, new_password = input$reset_pw, frames = frames, challenge_id = cid,
+                   ticket = reset_ticket())
       res <- tryCatch(api_request("/api/auth/reset-password", "POST", body, timeout = 120),
                       error = function(e) NULL)
       if (is.null(res)) return(no_api())
       if (res$status != 200)
         return(showNotification(paste("Password not changed:", api_error_message(res)),
                                 type = "error", duration = NULL))
-      updateTextInput(session, "reset_pw", value = "")
-      updateTextInput(session, "reset_pw2", value = "")
+      reset_ticket(NULL)
       updateTextInput(session, "login_id", value = em)
       nav_select("auth_tabs", "Log in")
       showNotification("Password changed. Log in with the new password and your face.",
